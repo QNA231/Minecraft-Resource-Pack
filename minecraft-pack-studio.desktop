@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Minecraft Resource Pack Studio
+Comment=Preview, Resolve Conflicts & Merge Minecraft Resource Packs
+Exec=bash -c "cd $(dirname %k) && ./start-linux.sh"
+Icon=applications-games
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+StartupNotify=true
