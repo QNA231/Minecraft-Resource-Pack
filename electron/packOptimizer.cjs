@@ -22,7 +22,15 @@ const PROTECTED_NAMESPACES = new Set([
   'c',
   'fabric',
   'forge',
-  'neoforge'
+  'neoforge',
+  'optigui',
+  'respackopts',
+  'fusion',
+  'ctm',
+  'custom_hud',
+  'customhud',
+  'moremcmeta',
+  'chime'
 ]);
 
 const ALREADY_COMPRESSED_EXTS = new Set([
@@ -79,7 +87,18 @@ function isJunkOrBloat(filePath, stripRpo = true, cleanOpt = true) {
 
   const ext = path.posix.extname(lower);
   if (cleanOpt) {
-    if (DESIGN_AND_UNSUPPORTED_EXTS.has(ext) || DOC_BLOAT_EXTS.has(ext)) {
+    if (DESIGN_AND_UNSUPPORTED_EXTS.has(ext)) {
+      return true;
+    }
+    if (DOC_BLOAT_EXTS.has(ext)) {
+      const inAssets = lower.startsWith('assets/') || lower.includes('/assets/');
+      // Preserve OptiGUI (.ini) configs and Minecraft texts/*.txt (splashes, credits, end)
+      if (ext === '.ini' && inAssets) {
+        return false;
+      }
+      if (ext === '.txt' && inAssets && lower.includes('/texts/')) {
+        return false;
+      }
       return true;
     }
   }
@@ -283,7 +302,6 @@ function isSafeToDownscalePath(canonicalPath) {
   return (
     lower.includes('/textures/block/') ||
     lower.includes('/textures/item/') ||
-    lower.includes('/textures/entity/') ||
     lower.includes('/textures/particle/') ||
     lower.includes('/textures/painting/') ||
     lower.includes('/textures/environment/') ||
@@ -292,7 +310,8 @@ function isSafeToDownscalePath(canonicalPath) {
 }
 
 /**
- * Downscales oversized PNG textures via Electron's nativeImage while preserving animated strip aspect ratios.
+ * Downscales oversized PNG textures with crisp nearest-neighbor sampling to preserve pixel art edges,
+ * while keeping animated strip aspect ratios intact.
  */
 function downscalePngIfNeeded(buf, canonicalPath, maxTextureSize, hasMcmeta, nativeImage) {
   if (!maxTextureSize || maxTextureSize <= 0 || !nativeImage) return buf;
@@ -311,6 +330,35 @@ function downscalePngIfNeeded(buf, canonicalPath, maxTextureSize, hasMcmeta, nat
     const newHeight = Math.max(1, Math.round(dims.height * scale));
     const img = nativeImage.createFromBuffer(buf);
     if (img.isEmpty()) return buf;
+
+    const size = img.getSize();
+    const srcBitmap = img.toBitmap();
+    if (
+      srcBitmap &&
+      size.width > 0 &&
+      size.height > 0 &&
+      srcBitmap.length === size.width * size.height * 4
+    ) {
+      const dstBitmap = Buffer.allocUnsafe(newWidth * newHeight * 4);
+      for (let y = 0; y < newHeight; y++) {
+        const srcY = Math.min(size.height - 1, Math.floor((y * size.height) / newHeight));
+        const srcRowOffset = srcY * size.width * 4;
+        const dstRowOffset = y * newWidth * 4;
+        for (let x = 0; x < newWidth; x++) {
+          const srcX = Math.min(size.width - 1, Math.floor((x * size.width) / newWidth));
+          const sIdx = srcRowOffset + srcX * 4;
+          const dIdx = dstRowOffset + x * 4;
+          dstBitmap[dIdx] = srcBitmap[sIdx];
+          dstBitmap[dIdx + 1] = srcBitmap[sIdx + 1];
+          dstBitmap[dIdx + 2] = srcBitmap[sIdx + 2];
+          dstBitmap[dIdx + 3] = srcBitmap[sIdx + 3];
+        }
+      }
+      const crispImg = nativeImage.createFromBitmap(dstBitmap, { width: newWidth, height: newHeight });
+      const out = crispImg.toPNG();
+      return out && out.length > 0 ? out : buf;
+    }
+
     const resized = img.resize({ width: newWidth, height: newHeight, quality: 'good' });
     const out = resized.toPNG();
     return out && out.length > 0 ? out : buf;
@@ -629,7 +677,8 @@ function readPackEntries(packPath, options = {}) {
  */
 function analyzePacksBloat({ packPathsInOrder = [], installedModIds = [], targetFormat = 97.1 }) {
   const seenPaths = new Set();
-  const namespaceStats = new Map(); // ns -> { files, bytes, installed }
+  const namespaceStats = new Map(); // ns -> { files, bytes, isProtected, isInstalledMod, isReferencedByPack }
+  const nsRefFiles = new Map(); // ns -> Array<() => Buffer>
   const installedSet = new Set(installedModIds.map(id => id.toLowerCase()));
 
   let totalUniqueFiles = 0;
@@ -678,6 +727,7 @@ function analyzePacksBloat({ packPathsInOrder = [], installedModIds = [], target
       totalRawBytes += bytes;
 
       // Namespace extraction (assets/<ns>/...)
+      const ext = path.posix.extname(lower);
       const assetsMatch = lower.match(/(?:^|\/)assets\/([^/]+)\//);
       if (assetsMatch) {
         const ns = assetsMatch[1];
@@ -687,12 +737,18 @@ function analyzePacksBloat({ packPathsInOrder = [], installedModIds = [], target
             files: 0,
             bytes: 0,
             isProtected: PROTECTED_NAMESPACES.has(ns),
-            isInstalledMod: installedSet.has(ns)
+            isInstalledMod: installedSet.has(ns),
+            isReferencedByPack: false
           });
         }
         const nsObj = namespaceStats.get(ns);
         nsObj.files++;
         nsObj.bytes += bytes;
+
+        if (JSON_MINIFY_EXTS.has(ext) || ext === '.properties' || ext === '.ini') {
+          if (!nsRefFiles.has(ns)) nsRefFiles.set(ns, []);
+          nsRefFiles.get(ns).push(item.getBuffer);
+        }
       }
 
       // Language files
@@ -702,7 +758,6 @@ function analyzePacksBloat({ packPathsInOrder = [], installedModIds = [], target
       }
 
       // JSON / JEM / JPM / MCMETA
-      const ext = path.posix.extname(lower);
       if (JSON_MINIFY_EXTS.has(ext)) {
         jsonFilesCount++;
         jsonBytes += bytes;
@@ -741,6 +796,40 @@ function analyzePacksBloat({ packPathsInOrder = [], installedModIds = [], target
           }
         } catch (e) {}
       }
+    }
+  }
+
+  // Transitive dependency scan: keep any pack-internal namespace referenced by protected/installed namespaces
+  // (e.g. betterleaves, fluffy_carpets, flower_clusters, punchy, vocal_villagers)
+  const reachable = new Set();
+  const queue = [];
+  for (const [ns, obj] of namespaceStats) {
+    if (obj.isProtected || obj.isInstalledMod) {
+      reachable.add(ns);
+      queue.push(ns);
+    }
+  }
+  const refRegex = /(?:^|["'=,\s])([a-z0-9_.-]+):[a-z0-9_./-]+/g;
+  while (queue.length > 0) {
+    const curNs = queue.shift();
+    const getters = nsRefFiles.get(curNs);
+    if (!getters) continue;
+    for (const getBuf of getters) {
+      try {
+        const text = getBuf().toString('utf8');
+        refRegex.lastIndex = 0;
+        let m;
+        while ((m = refRegex.exec(text)) !== null) {
+          const refNs = m[1];
+          if (namespaceStats.has(refNs) && !reachable.has(refNs)) {
+            reachable.add(refNs);
+            queue.push(refNs);
+            const targetObj = namespaceStats.get(refNs);
+            targetObj.isReferencedByPack = true;
+            targetObj.isProtected = true;
+          }
+        }
+      } catch (e) {}
     }
   }
 
@@ -840,6 +929,7 @@ module.exports = {
   isJunkOrBloat,
   normalizePackAssetPath,
   parseOverlayRange,
+  safeParseJsonText,
   minifyJsonBuffer,
   getPngDimensions,
   stripPngMetadata,

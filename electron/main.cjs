@@ -8,6 +8,7 @@ const {
   isJunkOrBloat,
   normalizePackAssetPath,
   parseOverlayRange,
+  safeParseJsonText,
   minifyJsonBuffer,
   stripPngMetadata,
   downscalePngIfNeeded,
@@ -623,9 +624,44 @@ ipcMain.handle('get-pack-asset', async (event, { packPath, relativePath }) => {
 });
 
 // Analyze enabled packs before baking to detect sources of bloat & slowdown
+function collectIdsFromModZip(mZip, outSet, depth = 0) {
+  try {
+    const fEntry = mZip.getEntry('fabric.mod.json');
+    if (fEntry) {
+      const meta = safeParseJson(fEntry.getData().toString('utf8'));
+      if (meta && meta.id) outSet.add(String(meta.id).toLowerCase());
+      if (meta && Array.isArray(meta.provides)) {
+        for (const p of meta.provides) outSet.add(String(p).toLowerCase());
+      }
+    }
+    const qEntry = mZip.getEntry('quilt.mod.json');
+    if (qEntry) {
+      const meta = safeParseJson(qEntry.getData().toString('utf8'));
+      if (meta?.quilt_loader?.id) outSet.add(String(meta.quilt_loader.id).toLowerCase());
+    }
+    const forgeEntry = mZip.getEntry('META-INF/mods.toml');
+    if (forgeEntry) {
+      const idMatch = forgeEntry.getData().toString('utf8').match(/modId\s*=\s*["']([^"']+)["']/i);
+      if (idMatch) outSet.add(idMatch[1].toLowerCase());
+    }
+    for (const entry of mZip.getEntries()) {
+      const norm = entry.entryName.replace(/\\/g, '/');
+      if (norm.startsWith('assets/')) {
+        const parts = norm.split('/');
+        if (parts[1]) outSet.add(parts[1].toLowerCase());
+      } else if (depth < 1 && norm.startsWith('META-INF/jars/') && norm.toLowerCase().endsWith('.jar')) {
+        try {
+          const nestedZip = new AdmZip(entry.getData());
+          collectIdsFromModZip(nestedZip, outSet, depth + 1);
+        } catch (eNested) {}
+      }
+    }
+  } catch (e) {}
+}
+
 ipcMain.handle('analyze-packs-bloat', async (event, { packPathsInOrder = [], gameDir = null, targetFormat = 97.1 } = {}) => {
   try {
-    const installedModIds = [];
+    const installedModIdSet = new Set();
     const pathsInfo = resolveGamePaths(gameDir);
     if (pathsInfo && pathsInfo.modsDir && fs.existsSync(pathsInfo.modsDir)) {
       try {
@@ -635,27 +671,12 @@ ipcMain.handle('analyze-packs-bloat', async (event, { packPathsInOrder = [], gam
           if (!lower.endsWith('.jar')) continue;
           try {
             const mZip = new AdmZip(path.join(pathsInfo.modsDir, mf));
-            const fEntry = mZip.getEntry('fabric.mod.json');
-            if (fEntry) {
-              const meta = safeParseJson(fEntry.getData().toString('utf8'));
-              if (meta && meta.id) installedModIds.push(meta.id);
-              continue;
-            }
-            const qEntry = mZip.getEntry('quilt.mod.json');
-            if (qEntry) {
-              const meta = safeParseJson(qEntry.getData().toString('utf8'));
-              if (meta?.quilt_loader?.id) installedModIds.push(meta.quilt_loader.id);
-              continue;
-            }
-            const forgeEntry = mZip.getEntry('META-INF/mods.toml');
-            if (forgeEntry) {
-              const idMatch = forgeEntry.getData().toString('utf8').match(/modId\s*=\s*["']([^"']+)["']/i);
-              if (idMatch) installedModIds.push(idMatch[1]);
-            }
+            collectIdsFromModZip(mZip, installedModIdSet, 0);
           } catch (eMod) {}
         }
       } catch (eMods) {}
     }
+    const installedModIds = Array.from(installedModIdSet);
 
     const report = analyzePacksBloat({
       packPathsInOrder,
@@ -794,9 +815,9 @@ ipcMain.handle('bake-packs', async (event, options) => {
               continue;
             }
           }
-          try {
-            const rawBuf = item.getBuffer();
-            const langJson = JSON.parse(rawBuf.toString('utf8'));
+          const rawBuf = item.getBuffer();
+          const langJson = safeParseJsonText(rawBuf.toString('utf8'));
+          if (langJson && typeof langJson === 'object' && !Array.isArray(langJson)) {
             if (!mergedLang[item.canonical]) mergedLang[item.canonical] = {};
             for (const [k, v] of Object.entries(langJson)) {
               if (!(k in mergedLang[item.canonical])) {
@@ -804,7 +825,7 @@ ipcMain.handle('bake-packs', async (event, options) => {
               }
             }
             continue;
-          } catch (e) {}
+          }
         }
 
         // Strip PBR Normal (_n.png) and Specular (_s.png) maps when paired with diffuse PNG
@@ -822,9 +843,9 @@ ipcMain.handle('bake-packs', async (event, options) => {
 
         // Deep merge sounds.json files across all packs
         if (lowerName.endsWith('sounds.json')) {
-          try {
-            const rawBuf = item.getBuffer();
-            const soundsJson = JSON.parse(rawBuf.toString('utf8'));
+          const rawBuf = item.getBuffer();
+          const soundsJson = safeParseJsonText(rawBuf.toString('utf8'));
+          if (soundsJson && typeof soundsJson === 'object' && !Array.isArray(soundsJson)) {
             if (!mergedSounds[item.canonical]) mergedSounds[item.canonical] = {};
             for (const [k, v] of Object.entries(soundsJson)) {
               if (!(k in mergedSounds[item.canonical])) {
@@ -832,7 +853,7 @@ ipcMain.handle('bake-packs', async (event, options) => {
               }
             }
             continue;
-          } catch (e) {}
+          }
         }
 
         // Normal files: Highest priority pack wins
