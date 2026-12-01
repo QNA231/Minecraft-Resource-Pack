@@ -1,72 +1,56 @@
 import React, { useState, useMemo } from 'react';
-import { 
-  Search, 
-  Image as ImageIcon, 
-  Volume2, 
-  Play, 
-  Square, 
-  Eye, 
-  Box, 
-  Info,
-  Filter,
+import {
+  Search,
+  Image as ImageIcon,
+  Volume2,
+  Play,
+  Square,
+  Eye,
+  Box,
+  HelpCircle,
   Sword,
   Palette,
   Ghost,
+  X,
   ChevronDown,
-  X
+  ChevronUp
 } from 'lucide-react';
+import { isJunkOrNonPreviewable, classifyAssetCategory } from '../utils/packAssetUtils';
 
-export default function TextureBrowser({ 
-  packs, 
+export default function TextureBrowser({
+  packs,
   activeAsset,
-  onSelectAssetForPreview, 
-  onFetchAsset 
+  onSelectAssetForPreview,
+  onFetchAsset
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [displayLimit, setDisplayLimit] = useState(120);
   const [audioPlaying, setAudioPlaying] = useState(null);
   const [audioUrl, setAudioUrl] = useState(null);
+  const [showInfo, setShowInfo] = useState(false);
 
-  // Filter out non-previewable, junk and metadata files
-  const isJunkOrNonPreviewable = (p) => {
-    const l = p.toLowerCase();
-    if (l.includes('__macosx') || l.includes('.ds_store') || l.includes('/._') || l.startsWith('._')) return true;
-    if (l.endsWith('.lang') || l.endsWith('.txt') || l.endsWith('.md') || l.includes('readme')) return true;
-    if (l.endsWith('.fsh') || l.endsWith('.vsh') || l.endsWith('.glsl') || l.endsWith('.properties') || l.endsWith('.rpo')) return true;
-    if (l.endsWith('.mcmeta') || l.endsWith('.bbmodel') || l.endsWith('.schematic') || l.endsWith('.nbt') || l.endsWith('.dat')) return true;
-    if (l.endsWith('.jem') || l.endsWith('.jpm') || l.endsWith('.json') || l.endsWith('.ini')) return true;
-    return false;
-  };
-
-  // Collect all unique previewable assets from enabled packs with winning pack
   const assetCatalog = useMemo(() => {
     const map = new Map();
     const enabledPacks = packs.filter(p => p.enabled);
 
     enabledPacks.forEach((pack, priorityIndex) => {
-      pack.files.forEach(filePath => {
+      (pack.files || []).forEach(filePath => {
         if (isJunkOrNonPreviewable(filePath)) return;
         const lower = filePath.toLowerCase();
         if (lower === 'pack.mcmeta' || lower === 'pack.png') return;
 
-        // Higher priority pack wins
         if (!map.has(lower)) {
           let type = 'other';
-          let category = 'other';
-
           if (lower.endsWith('.png')) type = 'image';
           else if (lower.endsWith('.ogg')) type = 'audio';
           else if (lower.endsWith('.json') || lower.endsWith('.jem')) type = 'model';
 
-          if (lower.includes('/textures/block/') || lower.includes('/models/block/')) category = 'block';
-          else if (lower.includes('/textures/item/') || lower.includes('/models/item/')) category = 'item';
-          else if (lower.includes('/textures/entity/') || lower.includes('/optifine/cem/') || lower.includes('/entity_model_features/')) category = 'entity';
-          else if (lower.includes('/textures/gui/') || lower.includes('/hud/') || lower.includes('/font/')) category = 'gui';
-          else if (lower.includes('/sounds/') || lower.endsWith('.ogg')) category = 'sound';
+          const category = classifyAssetCategory(lower);
 
           map.set(lower, {
             path: filePath,
+            lowerPath: lower,
             name: filePath.split('/').pop(),
             type,
             category,
@@ -81,10 +65,10 @@ export default function TextureBrowser({
     return Array.from(map.values());
   }, [packs]);
 
-  // Filter catalog
   const filteredCatalog = useMemo(() => {
+    const q = searchTerm.toLowerCase();
     return assetCatalog.filter((item) => {
-      const matchSearch = item.path.toLowerCase().includes(searchTerm.toLowerCase());
+      const matchSearch = !q || item.lowerPath.includes(q);
       const matchCategory = categoryFilter === 'all' || item.category === categoryFilter;
       return matchSearch && matchCategory;
     });
@@ -105,31 +89,53 @@ export default function TextureBrowser({
   };
 
   return (
-    <div className="flex flex-col h-full bg-[#121316] select-none">
+    <div className="flex flex-col h-full bg-[var(--bg-app)] select-none transition-colors">
       {/* Header controls & Categories */}
-      <div className="p-3 border-b border-[#2a2d36] bg-[#16181d] space-y-2.5">
-        <div className="p-2.5 rounded-lg bg-[#1a1d24] border border-[#2f3340] text-xs text-gray-300 flex items-start space-x-2">
-          <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-          <div>
-            <strong>Kho Tài Nguyên Hợp Nhất (Catalog):</strong> Đây là toàn bộ danh mục tài nguyên (ảnh, mô hình 3D, âm thanh) có mặt trong gói custom cuối cùng sau khi gộp. Các file text rác (`.lang`, `readme`) đã được lọc bỏ.
+      <div className="p-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center space-x-2">
+            <span className="font-bold text-[var(--text-primary)] text-xs tracking-wide">
+              Danh mục tài nguyên hợp nhất
+            </span>
+            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-blue-500/15 text-blue-300 border border-blue-500/30">
+              {assetCatalog.length.toLocaleString()} tệp
+            </span>
           </div>
+
+          <button
+            onClick={() => setShowInfo(!showInfo)}
+            className="flex items-center space-x-1 text-[11px] text-[var(--text-secondary)] hover:text-blue-500 transition cursor-pointer"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>Thông tin</span>
+            {showInfo ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+          </button>
         </div>
+
+        {showInfo && (
+          <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] leading-relaxed">
+            Hiển thị toàn bộ tệp ảnh và âm thanh thắng thế sau khi xếp chồng các pack đang bật. Các tệp văn bản và cấu hình thừa đã được ẩn để duyệt nhanh hơn.
+          </div>
+        )}
 
         {/* Search & Categories */}
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-gray-400" />
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-[var(--text-muted)]" />
             <input
               type="text"
-              placeholder="Tìm kiếm tài nguyên (sword, torch, creeper, sounds)..."
+              placeholder="Tìm tài nguyên..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-8 pr-8 py-1.5 rounded-md bg-[#1f2229] border border-[#323642] text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-emerald-500/50"
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setDisplayLimit(120);
+              }}
+              className="w-full pl-8 pr-8 py-1.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-emerald-500/60"
             />
             {searchTerm && (
               <button
                 onClick={() => setSearchTerm('')}
-                className="absolute right-2.5 top-2 text-gray-400 hover:text-gray-200 p-0.5"
+                className="absolute right-2.5 top-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] p-0.5 cursor-pointer"
                 title="Xóa tìm kiếm"
               >
                 <X className="w-3.5 h-3.5" />
@@ -137,24 +143,27 @@ export default function TextureBrowser({
             )}
           </div>
 
-          <div className="flex items-center space-x-1 bg-[#1f2229] p-1 rounded-md border border-[#323642] shrink-0 overflow-x-auto">
+          <div className="flex items-center space-x-1 bg-[var(--bg-elevated)] p-1 rounded-md border border-[var(--border-subtle)] shrink-0 overflow-x-auto">
             {[
               { id: 'all', label: 'Tất cả' },
               { id: 'block', icon: Box, label: 'Khối' },
               { id: 'item', icon: Sword, label: 'Vật phẩm' },
               { id: 'entity', icon: Ghost, label: 'Thực thể' },
-              { id: 'gui', icon: Palette, label: 'GUI' },
+              { id: 'gui', icon: Palette, label: 'Giao diện' },
               { id: 'sound', icon: Volume2, label: 'Âm thanh' }
             ].map((tab) => {
               const Icon = tab.icon;
               return (
                 <button
                   key={tab.id}
-                  onClick={() => { setCategoryFilter(tab.id); setDisplayLimit(120); }}
-                  className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-medium transition shrink-0 ${
+                  onClick={() => {
+                    setCategoryFilter(tab.id);
+                    setDisplayLimit(120);
+                  }}
+                  className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-medium transition shrink-0 cursor-pointer ${
                     categoryFilter === tab.id
-                      ? 'bg-emerald-600 text-white shadow'
-                      : 'text-gray-400 hover:text-gray-200'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {Icon && <Icon className="w-3 h-3" />}
@@ -166,94 +175,113 @@ export default function TextureBrowser({
         </div>
       </div>
 
-      {/* Grid */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-          {filteredCatalog.slice(0, displayLimit).map((item) => {
-            const isCurrentlySelected = activeAsset && activeAsset.path.toLowerCase() === item.path.toLowerCase();
-
-            return (
-              <div
-                key={item.path}
-                className={`p-2.5 rounded-lg border transition-all flex items-center justify-between gap-2 ${
-                  isCurrentlySelected
-                    ? 'border-2 border-emerald-500 bg-[#1e222a] shadow-lg shadow-emerald-950/30 ring-1 ring-emerald-500/50'
-                    : 'border-[#282b36] bg-[#1a1c22] hover:border-[#383d4c] hover:bg-[#1e2028]'
-                }`}
-              >
-                <div className="flex items-center space-x-2 min-w-0 flex-1">
-                  <div className="p-1.5 rounded bg-[#252833] text-gray-400 shrink-0">
-                    {item.type === 'image' && <ImageIcon className="w-3.5 h-3.5 text-blue-400" />}
-                    {item.type === 'audio' && <Volume2 className="w-3.5 h-3.5 text-amber-400" />}
-                    {item.type === 'model' && <Box className="w-3.5 h-3.5 text-emerald-400" />}
-                    {item.type === 'other' && <Box className="w-3.5 h-3.5 text-gray-400" />}
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="font-mono text-xs text-gray-200 truncate" title={item.path}>
-                      {item.name}
-                    </div>
-                    <div className="text-[10px] text-gray-400 truncate">
-                      #{item.priorityIndex + 1} {item.packName}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Action button */}
-                <div className="flex items-center space-x-1 shrink-0">
-                  {item.type === 'audio' ? (
-                    <button
-                      onClick={() => handlePlayAudio(item)}
-                      className="p-1.5 rounded bg-[#252833] hover:bg-emerald-600/80 text-gray-300 hover:text-white border border-[#383d4c] transition"
-                      title={audioPlaying === item.path ? 'Dừng phát' : 'Nghe âm thanh'}
-                    >
-                      {audioPlaying === item.path ? (
-                        <Square className="w-3.5 h-3.5 text-red-400" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5 text-emerald-400" />
-                      )}
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => onSelectAssetForPreview(item.path, item.packId)}
-                      className={`p-1.5 rounded transition ${
-                        isCurrentlySelected
-                          ? 'bg-emerald-600 text-white shadow'
-                          : 'bg-[#252833] hover:bg-emerald-600/80 text-gray-300 hover:text-white border border-[#383d4c]'
-                      }`}
-                      title="Xem trước 3D/2D"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Load more button */}
-        {filteredCatalog.length > displayLimit && (
-          <div className="pt-2 pb-6 flex justify-center">
-            <button
-              onClick={() => setDisplayLimit(prev => prev + 120)}
-              className="px-4 py-2 rounded-lg bg-[#1f2229] hover:bg-[#282c35] text-xs font-semibold text-gray-200 border border-[#323642] shadow transition flex items-center space-x-1.5"
-            >
-              <span>Tải thêm tài nguyên ({displayLimit} / {filteredCatalog.length.toLocaleString()})</span>
-            </button>
+      {/* Audio bar */}
+      {audioPlaying && audioUrl && (
+        <div className="px-3 py-2 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] flex items-center justify-between text-xs">
+          <div className="flex items-center space-x-2 text-emerald-400 truncate">
+            <Volume2 className="w-4 h-4 animate-pulse shrink-0" />
+            <span className="font-mono truncate">{audioPlaying}</span>
           </div>
+          <audio
+            src={audioUrl}
+            autoPlay
+            controls
+            onEnded={() => setAudioPlaying(null)}
+            className="h-7 w-48"
+          />
+        </div>
+      )}
+
+      {/* Asset List */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+        {filteredCatalog.length === 0 ? (
+          <div className="text-center py-16 text-[var(--text-muted)] text-xs">
+            Không tìm thấy tài nguyên nào khớp với bộ lọc
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {filteredCatalog.slice(0, displayLimit).map((item) => {
+                const isSelected = activeAsset && activeAsset.path.toLowerCase() === item.lowerPath;
+                return (
+                  <div
+                    key={item.path}
+                    className={`p-2.5 rounded-lg border transition-all flex items-center justify-between gap-2 ${
+                      isSelected
+                        ? 'border-2 border-emerald-500 bg-[var(--bg-elevated)] shadow-sm'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-center space-x-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded bg-[var(--bg-app)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
+                        {item.type === 'image' ? (
+                          <ImageIcon className="w-4 h-4 text-emerald-500" />
+                        ) : item.type === 'audio' ? (
+                          <Volume2 className="w-4 h-4 text-blue-500" />
+                        ) : (
+                          <Box className="w-4 h-4 text-amber-500" />
+                        )}
+                      </div>
+
+                      <div className="min-w-0">
+                        <div
+                          onClick={() => item.type !== 'audio' && onSelectAssetForPreview(item.path, item.packId)}
+                          className={`text-xs font-semibold truncate text-[var(--text-primary)] ${
+                            item.type !== 'audio' ? 'hover:text-emerald-500 cursor-pointer' : ''
+                          }`}
+                          title={item.path}
+                        >
+                          {item.name}
+                        </div>
+                        <div className="text-[10px] text-[var(--text-secondary)] truncate font-mono">
+                          #{item.priorityIndex + 1} {item.packName}
+                        </div>
+                      </div>
+                    </div>
+
+                    {item.type === 'audio' ? (
+                      <button
+                        onClick={() => handlePlayAudio(item)}
+                        className="p-1.5 rounded bg-[var(--bg-muted)] hover:bg-blue-600 text-[var(--text-primary)] hover:text-white transition shrink-0 cursor-pointer"
+                        title="Nghe thử âm thanh"
+                      >
+                        {audioPlaying === item.path ? (
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        )}
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => onSelectAssetForPreview(item.path, item.packId)}
+                        className={`p-1.5 rounded transition shrink-0 cursor-pointer ${
+                          isSelected
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-[var(--bg-muted)] hover:bg-emerald-600 hover:text-white text-[var(--text-secondary)]'
+                        }`}
+                        title="Xem trước"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {filteredCatalog.length > displayLimit && (
+              <div className="text-center pt-3">
+                <button
+                  onClick={() => setDisplayLimit(prev => prev + 120)}
+                  className="px-4 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)] font-medium transition cursor-pointer"
+                >
+                  Xem thêm ({filteredCatalog.length - displayLimit} tài nguyên còn lại)
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
-
-      {/* Hidden audio player */}
-      {audioUrl && (
-        <audio 
-          src={audioUrl} 
-          autoPlay 
-          onEnded={() => { setAudioPlaying(null); setAudioUrl(null); }} 
-          className="hidden" 
-        />
-      )}
     </div>
   );
 }

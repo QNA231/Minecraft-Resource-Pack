@@ -66,9 +66,6 @@ function getDefaultPackDir() {
 
   // Windows priority paths
   if (process.platform === 'win32') {
-    if (fs.existsSync('D:\\Downloads\\Sor3nPack\\assets')) {
-      return 'D:\\Downloads\\Sor3nPack\\assets';
-    }
     const appData = process.env.APPDATA;
     if (appData) {
       const mcWin = path.join(appData, '.minecraft', 'resourcepacks');
@@ -77,8 +74,6 @@ function getDefaultPackDir() {
   }
 
   // Linux priority paths (Fedora, Ubuntu, Arch, etc.)
-  const linuxSor3n = path.join(os.homedir(), 'Downloads', 'Sor3nPack', 'assets');
-  if (fs.existsSync(linuxSor3n)) return linuxSor3n;
   const mcLinux = path.join(os.homedir(), '.minecraft', 'resourcepacks');
   if (fs.existsSync(mcLinux)) return mcLinux;
 
@@ -92,7 +87,7 @@ function getDefaultPackDir() {
   return os.homedir();
 }
 
-function getDefaultOutputDir(baseDir, defaultName = 'Sor3nPack.zip') {
+function getDefaultOutputDir(baseDir, defaultName = 'MergedPack.zip') {
   if (baseDir && fs.existsSync(baseDir)) {
     const baseName = path.basename(baseDir).toLowerCase();
     if (baseName === 'assets') {
@@ -140,8 +135,9 @@ function createWindow() {
     height: 920,
     minWidth: 1050,
     minHeight: 680,
-    title: 'Minecraft Resource Pack Studio',
-    backgroundColor: '#121316',
+    title: 'PackForge',
+    icon: path.join(__dirname, 'icon.png'),
+    backgroundColor: '#0d0e11',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -269,10 +265,18 @@ function getPackOverlays(zip, targetFormat = 97.1) {
   return { activeOverlays, inactiveOverlays, overlayEntries };
 }
 
+// In-memory LRU-style cache for unchanged pack archives (avoids re-parsing .zip on refresh)
+const packInspectCache = new Map();
+
 // Inspect pack metadata and file list (filtered to active version)
 function inspectPack(packPath, targetFormat = 97.1) {
   try {
     const stats = fs.statSync(packPath);
+    const cacheKey = `${packPath}|${stats.size}|${stats.mtimeMs}|${targetFormat}`;
+    if (stats.isFile() && packInspectCache.has(cacheKey)) {
+      const cached = packInspectCache.get(cacheKey);
+      return { ...cached, enabled: true };
+    }
     const fileName = path.basename(packPath);
     const isZip = fileName.toLowerCase().endsWith('.zip');
     
@@ -374,7 +378,7 @@ function inspectPack(packPath, targetFormat = 97.1) {
 
     const uniqueFiles = Array.from(fileEntriesMap.values());
 
-    return {
+    const resultObj = {
       id: packPath,
       name: fileName.replace(/\.zip$/i, ''),
       fileName,
@@ -387,6 +391,17 @@ function inspectPack(packPath, targetFormat = 97.1) {
       files: uniqueFiles,
       enabled: true
     };
+
+    if (stats.isFile()) {
+      const cacheKey = `${packPath}|${stats.size}|${stats.mtimeMs}|${targetFormat}`;
+      if (packInspectCache.size >= 200) {
+        const oldestKey = packInspectCache.keys().next().value;
+        packInspectCache.delete(oldestKey);
+      }
+      packInspectCache.set(cacheKey, resultObj);
+    }
+
+    return { ...resultObj };
   } catch (err) {
     console.error('Failed to read pack:', packPath, err);
     return null;
@@ -400,12 +415,10 @@ function inspectPack(packPath, targetFormat = 97.1) {
 // Get initial cross-platform paths
 ipcMain.handle('get-initial-paths', async () => {
   const packDir = getDefaultPackDir();
-  const outputDir = getDefaultOutputDir(packDir, 'Sor3nPack.zip');
-  const gameDir = getDefaultGameDir();
+  const outputDir = getDefaultOutputDir(packDir, 'MergedPack.zip');
   return {
     defaultPackDir: packDir,
-    defaultOutputDir: outputDir,
-    defaultGameDir: gameDir
+    defaultOutputDir: outputDir
   };
 });
 
@@ -488,7 +501,7 @@ ipcMain.handle('save-pack-order', async (event, { folder, fileNames }) => {
     try {
       const txtLines = [
         '========================================================================',
-        'DANH SÁCH THỨ TỰ RESOURCE PACK - SOR3NPACK',
+        'DANH SÁCH THỨ TỰ RESOURCE PACK - PACKFORGE',
         `Thời gian cập nhật: ${new Date().toLocaleString('vi-VN')}`,
         `Thư mục: ${targetFolder}`,
         `Tổng số pack: ${fileNames.length}`,
@@ -538,6 +551,34 @@ ipcMain.handle('export-order-file', async (event, { content, defaultName, format
     return { success: true, filePath: result.filePath };
   } catch (err) {
     console.error('Failed to export order file:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+// Import external .zip pack files via drag-and-drop into current resourcepacks folder
+ipcMain.handle('import-pack-files', async (event, { targetDir, filePaths = [] }) => {
+  try {
+    if (!targetDir || !fs.existsSync(targetDir)) {
+      return { success: false, error: 'Thư mục đích không tồn tại' };
+    }
+    let copiedCount = 0;
+    const skipped = [];
+
+    for (const srcPath of filePaths) {
+      if (!srcPath || !fs.existsSync(srcPath)) continue;
+      const base = path.basename(srcPath);
+      if (!base.toLowerCase().endsWith('.zip')) {
+        skipped.push(base);
+        continue;
+      }
+      const destPath = path.join(targetDir, base);
+      if (path.resolve(srcPath) === path.resolve(destPath)) continue;
+      fs.copyFileSync(srcPath, destPath);
+      copiedCount++;
+    }
+
+    return { success: true, copiedCount, skipped };
+  } catch (err) {
     return { success: false, error: err.message };
   }
 });
@@ -624,86 +665,14 @@ ipcMain.handle('get-pack-asset', async (event, { packPath, relativePath }) => {
 });
 
 // Analyze enabled packs before baking to detect sources of bloat & slowdown
-function collectIdsFromModZip(mZip, outSet, depth = 0) {
-  try {
-    const fEntry = mZip.getEntry('fabric.mod.json');
-    if (fEntry) {
-      const meta = safeParseJson(fEntry.getData().toString('utf8'));
-      if (meta && meta.id) outSet.add(String(meta.id).toLowerCase());
-      if (meta && Array.isArray(meta.provides)) {
-        for (const p of meta.provides) outSet.add(String(p).toLowerCase());
-      }
-    }
-    const qEntry = mZip.getEntry('quilt.mod.json');
-    if (qEntry) {
-      const meta = safeParseJson(qEntry.getData().toString('utf8'));
-      if (meta?.quilt_loader?.id) outSet.add(String(meta.quilt_loader.id).toLowerCase());
-    }
-    const forgeEntry = mZip.getEntry('META-INF/mods.toml');
-    if (forgeEntry) {
-      const idMatch = forgeEntry.getData().toString('utf8').match(/modId\s*=\s*["']([^"']+)["']/i);
-      if (idMatch) outSet.add(idMatch[1].toLowerCase());
-    }
-    for (const entry of mZip.getEntries()) {
-      const norm = entry.entryName.replace(/\\/g, '/');
-      if (norm.startsWith('assets/')) {
-        const parts = norm.split('/');
-        if (parts[1]) outSet.add(parts[1].toLowerCase());
-      } else if (depth < 1 && norm.startsWith('META-INF/jars/') && norm.toLowerCase().endsWith('.jar')) {
-        try {
-          const nestedZip = new AdmZip(entry.getData());
-          collectIdsFromModZip(nestedZip, outSet, depth + 1);
-        } catch (eNested) {}
-      }
-    }
-  } catch (e) {}
-}
-
-ipcMain.handle('analyze-packs-bloat', async (event, { packPathsInOrder = [], gameDir = null, targetFormat = 97.1 } = {}) => {
-  try {
-    const installedModIdSet = new Set();
-    const pathsInfo = resolveGamePaths(gameDir);
-    if (pathsInfo && pathsInfo.modsDir && fs.existsSync(pathsInfo.modsDir)) {
-      try {
-        const modFiles = fs.readdirSync(pathsInfo.modsDir);
-        for (const mf of modFiles) {
-          const lower = mf.toLowerCase();
-          if (!lower.endsWith('.jar')) continue;
-          try {
-            const mZip = new AdmZip(path.join(pathsInfo.modsDir, mf));
-            collectIdsFromModZip(mZip, installedModIdSet, 0);
-          } catch (eMod) {}
-        }
-      } catch (eMods) {}
-    }
-    const installedModIds = Array.from(installedModIdSet);
-
-    const report = analyzePacksBloat({
-      packPathsInOrder,
-      installedModIds,
-      targetFormat
-    });
-
-    return {
-      success: true,
-      hasModsContext: installedModIds.length > 0,
-      installedModCount: installedModIds.length,
-      ...report
-    };
-  } catch (err) {
-    console.error('Analyze packs bloat error:', err);
-    return { success: false, error: err.message };
-  }
-});
-
 // Bake / Consolidate Packs with Multi-Version Resolution, Asset Pruning, PNG/JSON Optimization, and Fast STORE ZIP / Folder Output
 ipcMain.handle('bake-packs', async (event, options) => {
   const {
     packPathsInOrder = [],
-    outputPath = getDefaultOutputDir(null, 'Sor3nPack.zip'),
+    outputPath = getDefaultOutputDir(null, 'MergedPack.zip'),
     outputMode = 'zip', // 'zip' | 'folder'
-    packName = 'Sor3nPack',
-    packDescription = "Sor3n's Pack",
+    packName = 'MergedPack',
+    packDescription = "PackForge Merged Pack",
     packFormat = 97.1,
     cleanOptimization = true,
     stripRpo = true,
@@ -1057,62 +1026,6 @@ ipcMain.handle('bake-packs', async (event, options) => {
   }
 });
 
-// Inspect folder to detect whether it contains mods or resource packs
-function inspectFolderType(folderPath) {
-  if (!folderPath || !fs.existsSync(folderPath)) {
-    return { hasMods: false, hasPacks: false, jarCount: 0, packCount: 0, suggestedMode: null };
-  }
-
-  let jarCount = 0;
-  let packCount = 0;
-
-  try {
-    const items = fs.readdirSync(folderPath);
-    for (const item of items) {
-      const lower = item.toLowerCase();
-      if (lower.endsWith('.jar') || lower.endsWith('.jar.disabled')) {
-        jarCount++;
-      }
-      if (lower.endsWith('.zip') || lower === 'pack.mcmeta') {
-        packCount++;
-      }
-    }
-
-    const subMods = path.join(folderPath, 'mods');
-    if (fs.existsSync(subMods)) {
-      try {
-        const modItems = fs.readdirSync(subMods);
-        jarCount += modItems.filter(f => {
-          const l = f.toLowerCase();
-          return l.endsWith('.jar') || l.endsWith('.jar.disabled');
-        }).length;
-      } catch (e) {}
-    }
-
-    const subPacks = path.join(folderPath, 'resourcepacks');
-    if (fs.existsSync(subPacks)) {
-      try {
-        const packItems = fs.readdirSync(subPacks);
-        packCount += packItems.filter(f => {
-          const l = f.toLowerCase();
-          return l.endsWith('.zip') || fs.existsSync(path.join(subPacks, f, 'pack.mcmeta'));
-        }).length;
-      } catch (e) {}
-    }
-  } catch (e) {}
-
-  let suggestedMode = null;
-  if (jarCount > 0 && packCount === 0) {
-    suggestedMode = 'mods';
-  } else if (packCount > 0 && jarCount === 0) {
-    suggestedMode = 'packs';
-  } else if (jarCount > 0 && packCount > 0) {
-    suggestedMode = 'both';
-  }
-
-  return { hasMods: jarCount > 0, hasPacks: packCount > 0, jarCount, packCount, suggestedMode };
-}
-
 // Select folder dialog
 ipcMain.handle('select-folder', async (event, defaultPath) => {
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -1121,32 +1034,20 @@ ipcMain.handle('select-folder', async (event, defaultPath) => {
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const chosen = result.filePaths[0];
-
-  const info = inspectFolderType(chosen);
-  if (info.suggestedMode === 'mods' || (info.hasMods && !info.hasPacks)) {
-    saveUserSettings({ lastGameDir: chosen });
-  } else if (info.suggestedMode === 'packs' || (info.hasPacks && !info.hasMods)) {
-    saveUserSettings({ lastPackDir: chosen });
-  } else {
-    saveUserSettings({ lastPackDir: chosen, lastGameDir: chosen });
-  }
-
-  return {
-    path: chosen,
-    ...info
-  };
+  saveUserSettings({ lastPackDir: chosen });
+  return { path: chosen };
 });
 
 // Select save file dialog
 ipcMain.handle('select-save-file', async (event, options) => {
   const opts = typeof options === 'string' ? { defaultName: options } : (options || {});
-  const { defaultPath, defaultName = 'Sor3nPack.zip' } = opts;
+  const { defaultPath, defaultName = 'MergedPack.zip' } = opts;
   const targetDefault = defaultPath && fs.existsSync(path.dirname(defaultPath))
     ? defaultPath
     : getDefaultOutputDir(null, defaultName);
 
   const result = await dialog.showSaveDialog(mainWindow, {
-    title: 'Chọn nơi lưu Resource Pack Sor3nPack',
+    title: 'Chọn nơi lưu Resource Pack MergedPack',
     defaultPath: targetDefault,
     filters: [{ name: 'Minecraft Resource Pack', extensions: ['zip'] }]
   });
@@ -1165,1144 +1066,233 @@ ipcMain.handle('open-path', async (event, targetPath) => {
 });
 
 // ==========================================
-// Mod Studio Handlers & Dependency Resolver
+// Modrinth Resource Pack Hub APIs
 // ==========================================
 
-function getDefaultGameDir() {
-  const saved = loadUserSettings();
-  if (saved.lastGameDir && fs.existsSync(saved.lastGameDir)) {
-    return saved.lastGameDir;
+const MODRINTH_API_BASE = 'https://api.modrinth.com/v2';
+const MODRINTH_HEADERS = {
+  'User-Agent': 'MinecraftPackStudio/1.0.0 (github.com/QNA231/Minecraft-Resource-Pack)'
+};
+
+ipcMain.handle('open-external-url', async (event, url) => {
+  if (typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'))) {
+    await shell.openExternal(url);
+    return true;
   }
-
-  // Check if lastPackDir was actually a mods folder
-  if (saved.lastPackDir && fs.existsSync(saved.lastPackDir)) {
-    const base = path.basename(saved.lastPackDir).toLowerCase();
-    if (base === 'mods') return saved.lastPackDir;
-    try {
-      const items = fs.readdirSync(saved.lastPackDir);
-      if (items.some(f => f.toLowerCase().endsWith('.jar'))) {
-        return saved.lastPackDir;
-      }
-    } catch (e) {}
-  }
-
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA;
-    if (appData) {
-      const mcWin = path.join(appData, '.minecraft');
-      if (fs.existsSync(mcWin)) return mcWin;
-    }
-  }
-
-  const mcLinux = path.join(os.homedir(), '.minecraft');
-  if (fs.existsSync(mcLinux)) return mcLinux;
-
-  const mcMac = path.join(os.homedir(), 'Library', 'Application Support', 'minecraft');
-  if (fs.existsSync(mcMac)) return mcMac;
-
-  return path.join(os.homedir(), 'Downloads', 'Sor3nPack');
-}
-
-function resolveGamePaths(targetDir) {
-  let base = targetDir;
-  if (!base || !fs.existsSync(base)) {
-    base = getDefaultGameDir();
-  }
-  if (!base || !fs.existsSync(base)) {
-    base = os.homedir();
-  }
-
-  const cleanBase = base.replace(/[\\/]+$/, '');
-  let gameDir = cleanBase;
-  let modsDir = path.join(cleanBase, 'mods');
-
-  // Case 1: user selected the mods folder directly (named 'mods')
-  if (path.basename(cleanBase).toLowerCase() === 'mods') {
-    gameDir = path.dirname(cleanBase);
-    modsDir = cleanBase;
-  } 
-  // Case 2: user selected a folder containing .jar files directly (even if not named 'mods')
-  else if (fs.existsSync(cleanBase)) {
-    try {
-      const items = fs.readdirSync(cleanBase);
-      const hasJars = items.some(f => {
-        const l = f.toLowerCase();
-        return l.endsWith('.jar') || l.endsWith('.jar.disabled');
-      });
-      if (hasJars) {
-        gameDir = path.dirname(cleanBase);
-        modsDir = cleanBase;
-      } else if (fs.existsSync(path.join(cleanBase, 'mods'))) {
-        gameDir = cleanBase;
-        modsDir = path.join(cleanBase, 'mods');
-      }
-    } catch (e) {}
-  }
-
-  const saved = loadUserSettings();
-  let configDir = path.join(gameDir, 'config');
-  if (saved.lastConfigDir && fs.existsSync(saved.lastConfigDir)) {
-    configDir = saved.lastConfigDir;
-  }
-  const logsDir = path.join(gameDir, 'logs');
-  const crashDir = path.join(gameDir, 'crash-reports');
-
-  return { gameDir, modsDir, configDir, logsDir, crashDir };
-}
-
-function safeParseJson(rawText) {
-  try {
-    return JSON.parse(rawText);
-  } catch (e) {
-    try {
-      // Escape raw unescaped newlines/tabs inside quotes
-      const cleaned = rawText.replace(/"((?:[^"\\]|\\.)*)"/gs, (match) => {
-        return match.replace(/\r\n|\n|\r/g, '\\n').replace(/\t/g, '\\t');
-      });
-      return JSON.parse(cleaned);
-    } catch (e2) {
-      return null;
-    }
-  }
-}
-
-function inspectMod(filePath, configDir) {
-  const fileName = path.basename(filePath);
-  const enabled = !fileName.endsWith('.disabled');
-  const stats = fs.statSync(filePath);
-
-  let modId = fileName.replace(/\.jar(\.disabled)?$/i, '');
-  let modName = modId;
-  let version = '1.0.0';
-  let description = '';
-  let environment = '*';
-  let depends = {};
-  let provides = [];
-  let suggests = {};
-  let recommends = {};
-  let badges = [];
-  let iconBase64 = null;
-  let isLibrary = false;
-
-  try {
-    const zip = new AdmZip(filePath);
-    const fabricEntry = zip.getEntry('fabric.mod.json');
-    const quiltEntry = zip.getEntry('quilt.mod.json');
-    const forgeEntry = zip.getEntry('META-INF/mods.toml');
-
-    if (fabricEntry) {
-      const meta = safeParseJson(fabricEntry.getData().toString('utf8'));
-      if (meta) {
-        if (meta.id) modId = meta.id;
-        if (meta.name) modName = meta.name;
-        if (meta.version) version = meta.version;
-        if (meta.description) description = meta.description;
-        if (meta.environment) environment = meta.environment;
-        if (meta.depends) depends = meta.depends;
-
-        if (meta.provides) {
-          if (Array.isArray(meta.provides)) {
-            provides = meta.provides;
-          } else if (typeof meta.provides === 'object') {
-            provides = Object.keys(meta.provides);
-          }
-        }
-        if (meta.suggests) suggests = meta.suggests;
-        if (meta.recommends) recommends = meta.recommends;
-
-        // ModMenu metadata and badges
-        if (meta.custom && meta.custom.modmenu) {
-          if (Array.isArray(meta.custom.modmenu.badges)) {
-            badges = meta.custom.modmenu.badges.map(b => String(b).toLowerCase());
-          }
-        }
-
-        let iconPath = meta.icon;
-        if (typeof iconPath === 'object' && iconPath) {
-          iconPath = iconPath['128'] || iconPath['64'] || iconPath['32'] || Object.values(iconPath)[0];
-        }
-        if (iconPath) {
-          const iconEntry = zip.getEntry(iconPath);
-          if (iconEntry) {
-            iconBase64 = `data:image/png;base64,${iconEntry.getData().toString('base64')}`;
-          }
-        }
-      }
-    } else if (quiltEntry) {
-      const meta = safeParseJson(quiltEntry.getData().toString('utf8'));
-      if (meta) {
-        const qm = meta.quilt_loader || {};
-        if (qm.id) modId = qm.id;
-        if (meta.name || (meta.metadata && meta.metadata.name)) modName = meta.name || meta.metadata.name;
-        if (qm.version) version = qm.version;
-        if (meta.metadata && meta.metadata.description) description = meta.metadata.description;
-        if (qm.depends) {
-          if (Array.isArray(qm.depends)) {
-            qm.depends.forEach(d => { if (d && d.id) depends[d.id] = d.versions || '*'; });
-          } else {
-            depends = qm.depends;
-          }
-        }
-        if (qm.provides) {
-          if (Array.isArray(qm.provides)) {
-            provides = qm.provides.map(p => typeof p === 'string' ? p : p?.id).filter(Boolean);
-          }
-        }
-      }
-    } else if (forgeEntry) {
-      const tomlText = forgeEntry.getData().toString('utf8');
-      const idMatch = tomlText.match(/modId\s*=\s*["']([^"']+)["']/i);
-      const nameMatch = tomlText.match(/displayName\s*=\s*["']([^"']+)["']/i);
-      const verMatch = tomlText.match(/version\s*=\s*["']([^"']+)["']/i);
-      const descMatch = tomlText.match(/description\s*=\s*'''([\s\S]*?)'''|description\s*=\s*["']([^"']+)["']/i);
-      if (idMatch) modId = idMatch[1];
-      if (nameMatch) modName = nameMatch[1];
-      if (verMatch) version = verMatch[1];
-      if (descMatch) description = (descMatch[1] || descMatch[2] || '').trim();
-    }
-
-    if (!iconBase64) {
-      const commonIcons = [
-        `assets/${modId}/icon.png`,
-        `assets/${modId}/textures/icon.png`,
-        'icon.png',
-        'logo.png'
-      ];
-      for (const cPath of commonIcons) {
-        const e = zip.getEntry(cPath);
-        if (e) {
-          iconBase64 = `data:image/png;base64,${e.getData().toString('base64')}`;
-          break;
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('Failed to parse mod archive:', fileName, e.message);
-  }
-
-  const lowerId = modId.toLowerCase();
-  const lowerName = modName.toLowerCase();
-
-  // Strict list of pure backend library mod IDs (NO standalone gameplay or optimization mods)
-  const STRICT_PURE_LIBS = [
-    'fabric-api', 'fabricloader', 'cloth-config', 'cloth-config2',
-    'yet_another_config_lib', 'yet_another_config_lib_v3', 'yacl', 'architectury',
-    'midnightlib', 'owo', 'owo-lib', 'forgeconfigapiport',
-    'puzzleslib', 'resourcefullib', 'balm-fabric', 'balm',
-    'cardinal-components-base', 'cardinal-components-entity',
-    'cardinal-components-block', 'cardinal-components-item', 'cardinal-components-world',
-    'cardinal-components-scoreboard',
-    'mixinextras', 'fzzy_config', 'iceberg', 'prism', 'searchables', 'cristellib',
-    'fabric-language-kotlin', 'fabric-language-scala'
-  ];
-
-  // A mod is ONLY considered a library if officially badged as library by ModMenu OR matching STRICT_PURE_LIBS
-  if (badges.includes('library') || STRICT_PURE_LIBS.some(k => lowerId === k || lowerId === k.replace(/[-_]/g, ''))) {
-    isLibrary = true;
-  }
-
-  // Scan config files (both root config/ and 1-level subdirectories)
-  const configFiles = [];
-  if (fs.existsSync(configDir)) {
-    try {
-      const normId = lowerId.replace(/[-_]/g, '');
-      const entries = fs.readdirSync(configDir, { withFileTypes: true });
-      for (const ent of entries) {
-        if (ent.isFile()) {
-          const cfgName = ent.name;
-          const normCfg = cfgName.toLowerCase().replace(/[-_]/g, '');
-          if (normCfg.includes(normId) && (cfgName.endsWith('.toml') || cfgName.endsWith('.json') || cfgName.endsWith('.json5') || cfgName.endsWith('.properties') || cfgName.endsWith('.txt') || cfgName.endsWith('.yaml') || cfgName.endsWith('.yml'))) {
-            configFiles.push({
-              fileName: cfgName,
-              filePath: path.join(configDir, cfgName)
-            });
-          }
-        } else if (ent.isDirectory()) {
-          const subDirName = ent.name;
-          const normSub = subDirName.toLowerCase().replace(/[-_]/g, '');
-          const isDirMatch = normSub === normId || normSub.includes(normId) || normId.includes(normSub);
-          try {
-            const subEntries = fs.readdirSync(path.join(configDir, subDirName), { withFileTypes: true });
-            for (const subEnt of subEntries) {
-              if (subEnt.isFile()) {
-                const subCfgName = subEnt.name;
-                const normSubCfg = subCfgName.toLowerCase().replace(/[-_]/g, '');
-                if ((isDirMatch || normSubCfg.includes(normId)) && (subCfgName.endsWith('.toml') || subCfgName.endsWith('.json') || subCfgName.endsWith('.json5') || subCfgName.endsWith('.properties') || subCfgName.endsWith('.txt') || subCfgName.endsWith('.yaml') || subCfgName.endsWith('.yml'))) {
-                  configFiles.push({
-                    fileName: `${subDirName}/${subCfgName}`,
-                    filePath: path.join(configDir, subDirName, subCfgName)
-                  });
-                }
-              }
-            }
-          } catch (eSub) {}
-        }
-      }
-    } catch (e) {}
-  }
-
-  return {
-    filePath,
-    fileName,
-    enabled,
-    size: stats.size,
-    modifiedTime: stats.mtimeMs,
-    id: modId,
-    name: modName,
-    version,
-    description: description || 'Không có mô tả chi tiết.',
-    environment,
-    depends,
-    provides,
-    suggests,
-    recommends,
-    badges,
-    icon: iconBase64,
-    isLibrary,
-    configFiles,
-    dependents: []
-  };
-}
-
-// Global bisect state
-let bisectSession = null;
-
-// Scan mods in game directory
-ipcMain.handle('scan-mods', async (event, folderPath) => {
-  console.log('[MAIN] scan-mods received folderPath:', folderPath);
-  try {
-    const paths = resolveGamePaths(folderPath);
-    console.log('[MAIN] resolveGamePaths result:', JSON.stringify(paths));
-    const { gameDir, modsDir, configDir, logsDir, crashDir } = paths;
-
-    if (gameDir && fs.existsSync(gameDir)) {
-      saveUserSettings({ lastGameDir: gameDir });
-    }
-
-    if (!fs.existsSync(modsDir)) {
-      console.log('[MAIN] modsDir does NOT exist:', modsDir);
-      return {
-        success: true,
-        gameDir,
-        modsDir,
-        configDir,
-        logsDir,
-        crashDir,
-        mods: [],
-        orphanedMods: [],
-        conflicts: [],
-        totalCount: 0,
-        enabledCount: 0
-      };
-    }
-
-    const items = fs.readdirSync(modsDir);
-    console.log('[MAIN] items in modsDir:', items.length);
-    const mods = [];
-
-    // Scan primary modsDir
-    for (const item of items) {
-      const lower = item.toLowerCase();
-      const full = path.join(modsDir, item);
-      try {
-        const stat = fs.statSync(full);
-        if (stat.isFile() && (lower.endsWith('.jar') || lower.endsWith('.jar.disabled'))) {
-          const info = inspectMod(full, configDir);
-          if (info) mods.push(info);
-        } else if (stat.isDirectory()) {
-          // Check 1 level of subdirectories (e.g. mods/1.21.1/*.jar)
-          try {
-            const subItems = fs.readdirSync(full);
-            for (const sub of subItems) {
-              const subLower = sub.toLowerCase();
-              if (subLower.endsWith('.jar') || subLower.endsWith('.jar.disabled')) {
-                const subFull = path.join(full, sub);
-                const subStat = fs.statSync(subFull);
-                if (subStat.isFile()) {
-                  const info = inspectMod(subFull, configDir);
-                  if (info) mods.push(info);
-                }
-              }
-            }
-          } catch (e) {}
-        }
-      } catch (e) {}
-    }
-
-    // 1. Build lookup maps: Mod ID map & Virtual API Provider map
-    const modIdMap = new Map();
-    const providedApiMap = new Map(); // virtualApi -> Set<mod>
-
-    mods.forEach(m => {
-      modIdMap.set(m.id.toLowerCase(), m);
-      if (Array.isArray(m.provides)) {
-        m.provides.forEach(p => {
-          const pLower = String(p).toLowerCase();
-          if (!providedApiMap.has(pLower)) {
-            providedApiMap.set(pLower, new Set());
-          }
-          providedApiMap.get(pLower).add(m);
-        });
-      }
-    });
-
-    // 2. Populate dependents from depends, suggests, and recommends
-    mods.forEach(mod => {
-      if (!mod.enabled) return;
-
-      const registerDependencies = (depObj) => {
-        if (!depObj) return;
-        const depKeys = Array.isArray(depObj)
-          ? depObj.map(d => typeof d === 'string' ? d : d?.id).filter(Boolean)
-          : Object.keys(depObj);
-
-        for (const depId of depKeys) {
-          if (!depId) continue;
-          const depLower = depId.toLowerCase();
-
-          // Direct mod match
-          const target = modIdMap.get(depLower);
-          if (target && target.id !== mod.id) {
-            if (!target.dependents.includes(mod.name)) {
-              target.dependents.push(mod.name);
-            }
-          }
-
-          // Virtual provided API match (e.g. indium providing fabric-renderer-api-v1)
-          if (providedApiMap.has(depLower)) {
-            const providers = providedApiMap.get(depLower);
-            providers.forEach(provider => {
-              if (provider.id !== mod.id && !provider.dependents.includes(mod.name)) {
-                provider.dependents.push(mod.name);
-              }
-            });
-          }
-        }
-      };
-
-      registerDependencies(mod.depends);
-      registerDependencies(mod.suggests);
-      registerDependencies(mod.recommends);
-    });
-
-    // 3. Detect orphaned libraries strictly (only pure backend libraries with 0 active dependents)
-    const CORE_LOADERS = new Set(['fabric-api', 'fabricloader', 'minecraft', 'java', 'quilt_loader', 'forge', 'neoforge']);
-    mods.forEach(mod => {
-      if (mod.isLibrary && mod.enabled) {
-        const isCoreLoader = CORE_LOADERS.has(mod.id.toLowerCase());
-        if (!isCoreLoader && mod.dependents.length === 0) {
-          mod.isOrphaned = true;
-        }
-      }
-    });
-
-    // Detect duplicate mods (same mod id enabled multiple times)
-    const idCountMap = new Map();
-    mods.filter(m => m.enabled).forEach(m => {
-      const lower = m.id.toLowerCase();
-      if (!idCountMap.has(lower)) idCountMap.set(lower, []);
-      idCountMap.get(lower).push(m);
-    });
-
-    const duplicateConflicts = [];
-    idCountMap.forEach((duplicates, id) => {
-      if (duplicates.length > 1) {
-        duplicates.forEach(m => m.isDuplicate = true);
-        duplicateConflicts.push({
-          ids: [id],
-          activeMods: duplicates.map(m => m.name),
-          title: `Trùng lặp mod: ${duplicates[0].name}`,
-          desc: `Phát hiện ${duplicates.length} tệp cùng loại mod "${duplicates[0].name}" được bật đồng thời (${duplicates.map(m => m.fileName).join(', ')}). Game có thể gặp lỗi khởi động nếu không tắt bớt 1 bản.`
-        });
-      }
-    });
-
-    // Detect known redundancies & conflicts
-    const KNOWN_CONFLICTS = [
-      {
-        ids: ['entityculling', 'moreculling'],
-        title: 'Xung đột tối ưu hóa render (Culling)',
-        desc: 'Cả hai mod đều can thiệp vào quy trình ẩn thực thể (Entity Culling). Nên giữ lại một trong hai để tránh lỗi nhấp nháy hoặc tụt FPS.'
-      },
-      {
-        ids: ['shouldersurfing', 'betterthirdperson'],
-        title: 'Trùng lặp góc nhìn thứ ba',
-        desc: 'Hai mod cùng can thiệp vào ma trận camera F5, có thể gây đè góc nhìn hoặc lỗi tâm ngắm.'
-      },
-      {
-        ids: ['sodium', 'optifine'],
-        title: 'Không tương thích hệ thống render',
-        desc: 'Sodium và OptiFine không thể hoạt động chung. Hãy dùng bộ Fabric chuẩn (Sodium + Iris).'
-      },
-      {
-        ids: ['iris', 'optifine'],
-        title: 'Trùng lặp engine shader',
-        desc: 'Iris là giải pháp shader thay thế OptiFine trên Fabric.'
-      },
-      {
-        ids: ['ferritecore', 'hydrogen'],
-        title: 'Trùng lặp tối ưu hóa bộ nhớ',
-        desc: 'Hai mod cùng can thiệp sâu vào cấu trúc dữ liệu game để giảm RAM, có thể gây bất ổn định khi bật cùng lúc.'
-      }
-    ];
-
-    const detectedConflicts = [...duplicateConflicts];
-    const enabledModIds = new Set(mods.filter(m => m.enabled).map(m => m.id.toLowerCase()));
-    KNOWN_CONFLICTS.forEach(cf => {
-      const matches = cf.ids.filter(id => enabledModIds.has(id));
-      if (matches.length > 1) {
-        detectedConflicts.push({
-          ...cf,
-          activeMods: matches
-        });
-      }
-    });
-
-    console.log('[MAIN] scan-mods returning mods count:', mods.length, 'conflicts:', detectedConflicts.length);
-    return {
-      success: true,
-      gameDir,
-      modsDir,
-      configDir,
-      logsDir,
-      crashDir,
-      mods,
-      orphanedMods: mods.filter(m => m.isOrphaned),
-      conflicts: detectedConflicts,
-      totalCount: mods.length,
-      enabledCount: mods.filter(m => m.enabled).length
-    };
-  } catch (error) {
-    console.error('[MAIN] Scan mods error:', error);
-    return { success: false, error: error.message, mods: [] };
-  }
+  return false;
 });
 
-// Toggle single mod
-ipcMain.handle('toggle-mod', async (event, { filePath, enabled }) => {
+ipcMain.handle('modrinth-search', async (event, options = {}) => {
   try {
-    if (!fs.existsSync(filePath)) return { success: false, error: 'File mod không tồn tại.' };
-    const dir = path.dirname(filePath);
-    const base = path.basename(filePath);
-    let newPath = filePath;
+    const {
+      query = '',
+      gameVersion = '',
+      category = '',
+      sort = 'relevance',
+      offset = 0,
+      limit = 20
+    } = options;
 
-    if (enabled && base.endsWith('.disabled')) {
-      newPath = path.join(dir, base.replace(/\.disabled$/i, ''));
-      fs.renameSync(filePath, newPath);
-    } else if (!enabled && !base.endsWith('.disabled')) {
-      newPath = path.join(dir, base + '.disabled');
-      fs.renameSync(filePath, newPath);
+    const facets = [['project_type:resourcepack']];
+    if (gameVersion) facets.push([`versions:${gameVersion}`]);
+    if (category) facets.push([`categories:${category}`]);
+
+    const params = new URLSearchParams({
+      query,
+      facets: JSON.stringify(facets),
+      index: sort,
+      offset: String(offset),
+      limit: String(limit)
+    });
+
+    const resp = await fetch(`${MODRINTH_API_BASE}/search?${params.toString()}`, {
+      headers: MODRINTH_HEADERS
+    });
+    if (!resp.ok) {
+      return { success: false, error: `Modrinth trả về mã lỗi ${resp.status}` };
     }
-
-    return { success: true, newPath, enabled };
+    const data = await resp.json();
+    return { success: true, ...data };
   } catch (err) {
     return { success: false, error: err.message };
   }
 });
 
-// Batch toggle mods
-ipcMain.handle('batch-toggle-mods', async (event, { updates }) => {
+ipcMain.handle('modrinth-project-details', async (event, { projectId }) => {
   try {
-    const results = [];
-    for (const item of updates) {
-      const { filePath, enabled } = item;
-      if (!fs.existsSync(filePath)) continue;
-      const dir = path.dirname(filePath);
-      const base = path.basename(filePath);
-      let newPath = filePath;
+    if (!projectId) return { success: false, error: 'Thiếu mã dự án Modrinth' };
 
-      if (enabled && base.endsWith('.disabled')) {
-        newPath = path.join(dir, base.replace(/\.disabled$/i, ''));
-        fs.renameSync(filePath, newPath);
-      } else if (!enabled && !base.endsWith('.disabled')) {
-        newPath = path.join(dir, base + '.disabled');
-        fs.renameSync(filePath, newPath);
-      }
-      results.push({ oldPath: filePath, newPath, enabled });
+    const [projResp, verResp] = await Promise.all([
+      fetch(`${MODRINTH_API_BASE}/project/${encodeURIComponent(projectId)}`, { headers: MODRINTH_HEADERS }),
+      fetch(`${MODRINTH_API_BASE}/project/${encodeURIComponent(projectId)}/version`, { headers: MODRINTH_HEADERS })
+    ]);
+
+    if (!projResp.ok) {
+      return { success: false, error: `Không thể tải chi tiết dự án (${projResp.status})` };
     }
-    return { success: true, results };
+
+    const project = await projResp.json();
+    const versions = verResp.ok ? await verResp.json() : [];
+
+    return { success: true, project, versions };
   } catch (err) {
     return { success: false, error: err.message };
   }
 });
 
-// Read mod config
-ipcMain.handle('read-mod-config', async (event, filePath) => {
-  try {
-    if (!fs.existsSync(filePath)) return { success: false, error: 'File cấu hình không tồn tại.' };
-    const content = fs.readFileSync(filePath, 'utf8');
-    return { success: true, content, filePath, fileName: path.basename(filePath) };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-});
-
-// Save mod config
-ipcMain.handle('save-mod-config', async (event, { filePath, content }) => {
-  try {
-    fs.writeFileSync(filePath, content, 'utf8');
-    return { success: true };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-});
-
-// Select external config directory
-ipcMain.handle('select-config-dir', async (event, defaultPath) => {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: 'Chọn thư mục config của game Minecraft',
-    properties: ['openDirectory'],
-    defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : getDefaultGameDir()
+function computeFileSha1(filePath) {
+  const crypto = require('crypto');
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha1');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
   });
-  if (result.canceled || result.filePaths.length === 0) return null;
-  const chosen = result.filePaths[0];
-  saveUserSettings({ lastConfigDir: chosen });
-  return chosen;
-});
+}
 
-// Initialize sample config files for popular mods
-ipcMain.handle('init-sample-configs', async (event, gameDir) => {
+ipcMain.handle('modrinth-download-pack', async (event, { url, filename, targetDir, sha1, replaceOldPath }) => {
   try {
-    const { configDir } = resolveGamePaths(gameDir);
-    if (!fs.existsSync(configDir)) {
-      fs.mkdirSync(configDir, { recursive: true });
+    if (!url || !filename || !targetDir) {
+      return { success: false, error: 'Thiếu thông tin tải tệp' };
+    }
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
     }
 
-    const sampleConfigs = [
-      {
-        name: 'shouldersurfing-client.toml',
-        content: `# Shoulder Surfing Reloaded configuration\n[perspective]\n\tadjust_player_transparency = false\n\tis_perspective_toggled = true\n\tcrosshair_type = "DYNAMIC"\n`
-      },
-      {
-        name: 'sodium-options.json',
-        content: `{\n  "quality": {\n    "weather_quality": "HIGH",\n    "leaf_quality": "FAST"\n  },\n  "advanced": {\n    "cpu_render_ahead_limit": 3\n  }\n}\n`
-      },
-      {
-        name: 'entityculling.json',
-        content: `{\n  "entityCulling": true,\n  "blockEntityCulling": true,\n  "renderNametagsThroughBlocks": false\n}\n`
-      },
-      {
-        name: 'moreculling.toml',
-        content: `[culling]\n\tcustom_entity_culling = true\n\titem_frame_culling = true\n`
-      },
-      {
-        name: 'dynamic_fps.json',
-        content: `{\n  "idle_fps": 15,\n  "unfocused_fps": 30\n}\n`
-      },
-      {
-        name: 'ferritecore.toml',
-        content: `[memory]\n\tfast_predicates = true\n\tmodel_deduplication = true\n`
-      },
-      {
-        name: 'zoomify.json',
-        content: `{\n  "zoom_in_time": 0.1,\n  "zoom_out_time": 0.1,\n  "default_zoom_level": 4.0\n}\n`
-      }
-    ];
+    const safeName = path.basename(filename);
+    const destPath = path.join(targetDir, safeName);
+    const tempPath = destPath + '.downloading';
 
-    let createdCount = 0;
-    for (const sc of sampleConfigs) {
-      const p = path.join(configDir, sc.name);
-      if (!fs.existsSync(p)) {
-        fs.writeFileSync(p, sc.content, 'utf8');
-        createdCount++;
+    const resp = await fetch(url, { headers: MODRINTH_HEADERS });
+    if (!resp.ok) {
+      return { success: false, error: `Không thể tải tệp (${resp.status})` };
+    }
+
+    const arrayBuf = await resp.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+
+    if (sha1) {
+      const crypto = require('crypto');
+      const actualSha1 = crypto.createHash('sha1').update(buf).digest('hex');
+      if (actualSha1.toLowerCase() !== sha1.toLowerCase()) {
+        return { success: false, error: 'Kiểm tra mã băm sha1 thất bại, tệp tải về không khớp.' };
       }
     }
 
-    return { success: true, configDir, createdCount };
+    fs.writeFileSync(tempPath, buf);
+    fs.renameSync(tempPath, destPath);
+
+    // Clear pack cache for destination path
+    for (const k of packInspectCache.keys()) {
+      if (k.startsWith(destPath + '|')) packInspectCache.delete(k);
+    }
+
+    // If updating an existing pack with a different filename, remove the old file safely
+    if (replaceOldPath && fs.existsSync(replaceOldPath) && path.resolve(replaceOldPath) !== path.resolve(destPath)) {
+      try {
+        fs.unlinkSync(replaceOldPath);
+      } catch (eRm) {}
+    }
+
+    return { success: true, filePath: destPath, fileName: safeName };
   } catch (err) {
     return { success: false, error: err.message };
   }
 });
 
-// ==========================================
-// Intelligent Multi-Source Crash Log Scanner & Analyzer
-// Supports ~/.minecraft, /tmp, flatpak, Prism/Legacy launchers, custom file select, and clipboard text
-// ==========================================
+ipcMain.handle('modrinth-check-updates', async (event, { packPaths = [], gameVersion = '' }) => {
+  try {
+    const hashToPack = new Map();
+    const hashes = [];
 
-function findCandidateCrashLogs(gameDir) {
-  const candidates = [];
-  const seenPaths = new Set();
-
-  function addCandidate(filePath, category) {
-    if (!filePath || seenPaths.has(filePath)) return;
-    try {
-      if (fs.existsSync(filePath)) {
-        const stat = fs.statSync(filePath);
-        if (stat.isFile() && stat.size > 0 && stat.size < 50 * 1024 * 1024) {
-          seenPaths.add(filePath);
-          candidates.push({
-            filePath,
-            fileName: path.basename(filePath),
-            category,
-            mtime: stat.mtimeMs,
-            dateStr: stat.mtime.toLocaleString('vi-VN'),
-            size: stat.size
-          });
-        }
-      }
-    } catch (e) {}
-  }
-
-  const { crashDir, logsDir, gameDir: resolvedGameDir } = resolveGamePaths(gameDir);
-
-  // 1. Game directory crash-reports
-  if (fs.existsSync(crashDir)) {
-    try {
-      const files = fs.readdirSync(crashDir);
-      for (const f of files) {
-        if (f.startsWith('crash-') || f.includes('crash')) {
-          addCandidate(path.join(crashDir, f), 'crash-reports');
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 2. Game directory logs
-  if (fs.existsSync(logsDir)) {
-    try {
-      const files = fs.readdirSync(logsDir);
-      for (const f of files) {
-        if (f === 'latest.log' || f === 'debug.log') {
-          addCandidate(path.join(logsDir, f), 'logs');
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 3. Game root directory (hs_err_pid*.log, launcher logs)
-  if (fs.existsSync(resolvedGameDir)) {
-    try {
-      const files = fs.readdirSync(resolvedGameDir);
-      for (const f of files) {
-        const l = f.toLowerCase();
-        if (l.startsWith('hs_err_pid') || l === 'launcher_log.txt' || l === 'output-client.txt') {
-          addCandidate(path.join(resolvedGameDir, f), 'thư mục game');
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 4. Default ~/.minecraft on Linux / %APPDATA%\.minecraft
-  const defaultMc = process.platform === 'win32'
-    ? (process.env.APPDATA ? path.join(process.env.APPDATA, '.minecraft') : path.join(os.homedir(), '.minecraft'))
-    : path.join(os.homedir(), '.minecraft');
-
-  if (fs.existsSync(defaultMc) && path.resolve(defaultMc) !== path.resolve(resolvedGameDir)) {
-    const mcCrash = path.join(defaultMc, 'crash-reports');
-    if (fs.existsSync(mcCrash)) {
+    for (const p of packPaths) {
+      if (!p || !p.toLowerCase().endsWith('.zip') || !fs.existsSync(p)) continue;
       try {
-        fs.readdirSync(mcCrash).filter(f => f.startsWith('crash-') || f.includes('crash')).forEach(f => {
-          addCandidate(path.join(mcCrash, f), '.minecraft/crash-reports');
-        });
+        const h = await computeFileSha1(p);
+        hashToPack.set(h, p);
+        hashes.push(h);
       } catch (e) {}
     }
-    const mcLogs = path.join(defaultMc, 'logs');
-    if (fs.existsSync(mcLogs)) {
-      addCandidate(path.join(mcLogs, 'latest.log'), '.minecraft/logs');
-      addCandidate(path.join(mcLogs, 'debug.log'), '.minecraft/logs');
+
+    if (hashes.length === 0) {
+      return { success: true, updates: [], matchedCount: 0 };
     }
-  }
 
-  // 5. System Temp directory (/tmp or %TEMP%) - Essential for Fedora Linux & Launchers
-  const tempDirs = new Set([os.tmpdir()]);
-  if (process.platform === 'linux' || process.platform === 'darwin') {
-    tempDirs.add('/tmp');
-    tempDirs.add('/var/tmp');
-  }
-
-  const now = Date.now();
-  const maxAgeMs = 7 * 24 * 60 * 60 * 1000; // Within 7 days
-
-  for (const tDir of tempDirs) {
-    if (fs.existsSync(tDir)) {
-      try {
-        const items = fs.readdirSync(tDir);
-        for (const item of items) {
-          const l = item.toLowerCase();
-          const matches = l.startsWith('hs_err_pid') ||
-            l.includes('crash') ||
-            l.includes('minecraft') ||
-            l.includes('craft') ||
-            l === 'latest.log' ||
-            l.endsWith('.tmp') ||
-            l.startsWith('tl_') ||
-            l.startsWith('tlauncher') ||
-            l.startsWith('prismlauncher') ||
-            l.includes('fabric');
-
-          if (matches) {
-            const p = path.join(tDir, item);
-            try {
-              const stat = fs.statSync(p);
-              if (stat.isFile() && (now - stat.mtimeMs) < maxAgeMs) {
-                // If it's a generic .tmp file, verify it has text content related to Minecraft/Java
-                if (l.endsWith('.tmp')) {
-                  const fd = fs.openSync(p, 'r');
-                  const buf = Buffer.alloc(1024);
-                  const bytesRead = fs.readSync(fd, buf, 0, 1024, 0);
-                  fs.closeSync(fd);
-                  const sample = buf.toString('utf8', 0, bytesRead).toLowerCase();
-                  if (sample.includes('minecraft') || sample.includes('fabric') || sample.includes('java') || sample.includes('exception') || sample.includes('error') || sample.includes('mixin')) {
-                    addCandidate(p, 'thư mục tạm (/tmp)');
-                  }
-                } else {
-                  addCandidate(p, 'thư mục tạm (/tmp)');
-                }
-              }
-            } catch (statErr) {}
-          }
-        }
-      } catch (e) {}
-    }
-  }
-
-  // Sort candidate logs: newest first
-  candidates.sort((a, b) => b.mtime - a.mtime);
-  return candidates;
-}
-
-function parseAndDiagnoseCrashLog(logContent, logSource, logDate, sourceCategory = 'Tự động') {
-  let summary = 'Chưa xác định được nguyên nhân cụ thể từ stack trace.';
-  let culprit = 'Chưa xác định';
-  let advice = 'Bạn có thể sử dụng công cụ chẩn đoán 50/50 để tự động khoanh vùng mod gây lỗi.';
-  let identifiedModId = null;
-
-  const lines = logContent.split('\n');
-  const lower = logContent.toLowerCase();
-
-  // 1. Missing dependencies (Fabric Loader / NeoForge)
-  const missingDepMatch = logContent.match(/Mod '([^']+)' \(([^)]+)\) requires .*?(?:but only|which is missing)/i) ||
-    logContent.match(/Mod '([^']+)' requires ([^,\n]+)/i) ||
-    logContent.match(/Some of your mods are incompatible with the game or each other![\s\S]*?A potential solution has been determined:[\s\S]*?- ([\s\S]*?)(?:More details:|$)/i);
-
-  if (missingDepMatch) {
-    culprit = 'Thiếu thư viện / Phụ thuộc mod';
-    if (missingDepMatch[1] && missingDepMatch[1].length < 150) {
-      summary = `Lỗi phụ thuộc: ${missingDepMatch[1].trim()}`;
-    } else {
-      summary = 'Một hoặc nhiều mod đang thiếu thư viện phụ thuộc để có thể khởi động.';
-    }
-    advice = 'Kiểm tra thông báo chi tiết trong nhật ký bên dưới và tải các thư viện yêu cầu trên Modrinth hoặc CurseForge.';
-  }
-  // 2. Indium missing with Sodium (Fabric Rendering API)
-  else if (lower.includes('rendereraccess') || (lower.includes('sodium') && lower.includes('continuity') && lower.includes('renderer'))) {
-    culprit = 'Thiếu mod Indium';
-    summary = 'Mod sử dụng Fabric Rendering API (như Continuity, Chipped...) cần có mod Indium khi chạy chung với Sodium.';
-    advice = 'Tải và thêm mod "Indium" vào thư mục mods/ để Sodium hỗ trợ Fabric Rendering API.';
-  }
-  // 3. Shoulder Surfing Reloaded + Iris conflict
-  else if (lower.includes('shouldersurfing') && (lower.includes('iris') || lower.includes('shader') || lower.includes('transparency') || lower.includes('normalmatrix'))) {
-    culprit = 'Shoulder Surfing Reloaded';
-    identifiedModId = 'shouldersurfing';
-    summary = 'Xung đột ma trận camera góc nhìn thứ ba với Iris Shaders (gây đen giáp trên giá để giáp hoặc crash).';
-    advice = 'Vào file shouldersurfing-client.toml, chỉnh adjust_player_transparency = false và crosshair_type = "STATIC".';
-  }
-  // 4. Polytone Core Shader Crash
-  else if (lower.includes('polytone') && (lower.includes('shader') || lower.includes('mixin') || lower.includes('pipeline') || lower.includes('core'))) {
-    culprit = 'Polytone';
-    identifiedModId = 'polytone';
-    summary = 'Mod Polytone xung đột khi nạp Core Shader hoặc biến dạng màu sắc texture trên Fabric.';
-    advice = 'Mod Polytone đang gây văng resource pack hoặc crash shader. Bạn nên tắt mod Polytone.';
-  }
-  // 5. JVM Fatal Crash / Linux OpenGL Mesa Driver Crash (hs_err_pid)
-  else if (lower.includes('a fatal error has been detected by the java runtime environment') || lower.includes('problematic frame:') || (lower.includes('sigsegv') && lower.includes('_dri.so'))) {
-    culprit = 'Lỗi Driver Card đồ họa (OpenGL Mesa Linux)';
-    if (lower.includes('iris_dri.so') || lower.includes('radeonsi_dri.so') || lower.includes('i965_dri.so') || lower.includes('mesa') || lower.includes('libgl.so')) {
-      summary = 'Trình điều khiển đồ họa Mesa của Linux bị crash khi xử lý lệnh vẽ OpenGL của Shader.';
-      advice = 'Chạy game với tham số môi trường: MESA_GL_VERSION_OVERRIDE=4.6 MESA_GLSL_VERSION_OVERRIDE=460 java -jar launcher.jar hoặc cập nhật Mesa trên Fedora (sudo dnf upgrade mesa*).';
-    } else {
-      summary = 'Máy ảo Java (JVM) gặp lỗi Fatal Crash nghiêm trọng từ thư viện phần cứng hoặc driver hệ thống.';
-      advice = 'Kiểm tra driver card đồ họa, thử chuyển đổi giữa Wayland và X11 hoặc chạy qua tham số MESA.';
-    }
-  }
-  // 6. Mixin Apply Failure
-  else if (lower.includes('mixinapplyerror') || lower.includes('mixintransformererror') || lower.includes('critical injection failure')) {
-    const mixinMatch = logContent.match(/in config \[([^\]]+)\] FAILED/i) || logContent.match(/Mixin \[([^\]]+)\]/i);
-    const configName = mixinMatch ? mixinMatch[1].replace('.mixins.json', '') : 'Không rõ';
-    culprit = `Lỗi Mixin (${configName})`;
-    identifiedModId = configName;
-    summary = `Mod ${configName} bị lỗi khi chèn mã can thiệp (Mixin) vào nhân game Minecraft.`;
-    advice = `Thử cập nhật hoặc tạm thời tắt mod ${configName} để tránh xung đột với các mod tối ưu khác.`;
-  }
-  // 7. Duplicate Mods
-  else if (lower.includes('duplicatemodsexception') || lower.includes('duplicate mod id found') || lower.includes('duplicate mod')) {
-    const dupMatch = logContent.match(/duplicate mod id found: ([a-zA-Z0-9_-]+)/i) || logContent.match(/Duplicate mod '([^']+)'/i);
-    const dupName = dupMatch ? dupMatch[1] : 'Trùng lặp';
-    culprit = `Trùng lặp mod (${dupName})`;
-    identifiedModId = dupName;
-    summary = `Phát hiện có 2 file jar khác nhau cùng chứa mod "${dupName}".`;
-    advice = `Vào bộ lọc "Trùng lặp" trong danh sách mod của ứng dụng và tắt/xóa bớt một trong hai bản.`;
-  }
-  // 8. Java Version Mismatch
-  else if (lower.includes('unsupportedclassversionerror')) {
-    const verMatch = logContent.match(/class file version ([0-9]+)/i);
-    const verNum = verMatch ? parseInt(verMatch[1], 10) : 0;
-    const reqJava = verNum === 65 ? 'Java 21' : verNum === 61 ? 'Java 17' : 'phiên bản Java mới hơn';
-    culprit = `Sai phiên bản Java (Cần ${reqJava})`;
-    summary = `Mod được biên dịch bằng ${reqJava}, nhưng Launcher đang chạy phiên bản Java cũ hơn.`;
-    advice = `Vào cài đặt của Launcher và đổi đường dẫn Java sang ${reqJava}.`;
-  }
-  // 9. OutOfMemoryError
-  else if (lower.includes('outofmemoryerror')) {
-    culprit = 'Tràn bộ nhớ RAM (OutOfMemoryError)';
-    summary = 'Minecraft đã sử dụng vượt quá dung lượng bộ nhớ RAM được cấp phát.';
-    advice = 'Mở Launcher (Legacy / Prism / CurseForge) và nâng lượng RAM cấp phát (Xmx) lên tối thiểu 4GB - 6GB.';
-  }
-  // 10. General Exception Parser
-  else {
-    for (const line of lines) {
-      if (line.includes('Description:')) {
-        summary = line.replace('Description:', '').trim();
-      }
-      if (line.includes('Caused by:') || line.includes('Mixin apply failed:')) {
-        summary = line.trim();
-        const pkgMatch = line.match(/(?:at\s+|failed:\s+|Caused by:\s+[a-zA-Z0-9_.]*?)([a-zA-Z0-9_]{3,}\.[a-zA-Z0-9_.]+)/);
-        if (pkgMatch) {
-          const pkg = pkgMatch[1];
-          if (!pkg.startsWith('java.') && !pkg.startsWith('sun.') && !pkg.startsWith('net.minecraft.') && !pkg.startsWith('com.mojang.')) {
-            culprit = pkg.split('.').slice(0, 3).join('.');
-          }
-        }
-        break;
-      }
-    }
-  }
-
-  return {
-    success: true,
-    logSource: path.basename(logSource),
-    logPath: logSource,
-    logLocationType: sourceCategory,
-    logDate: typeof logDate === 'string' ? logDate : logDate.toLocaleString('vi-VN'),
-    summary,
-    culprit,
-    identifiedModId,
-    advice,
-    preview: lines.slice(0, 150).join('\n')
-  };
-}
-
-// Get all available crash/log candidates across directories
-ipcMain.handle('get-available-crash-logs', async (event, gameDir) => {
-  try {
-    const candidates = findCandidateCrashLogs(gameDir);
-    return { success: true, logs: candidates };
-  } catch (err) {
-    return { success: false, error: err.message, logs: [] };
-  }
-});
-
-// Select custom crash/log file manually
-ipcMain.handle('select-crash-file', async () => {
-  try {
-    const result = await dialog.showOpenDialog(mainWindow, {
-      title: 'Chọn tệp nhật ký hoặc crash log',
-      properties: ['openFile'],
-      filters: [
-        { name: 'Log & Crash files (*.log, *.txt, *.tmp, hs_err*)', extensions: ['log', 'txt', 'tmp'] },
-        { name: 'Tất cả các tệp (*.*)', extensions: ['*'] }
-      ]
+    // Step 1: Identify current Modrinth version & project_id for each local hash
+    const lookupResp = await fetch(`${MODRINTH_API_BASE}/version_files`, {
+      method: 'POST',
+      headers: { ...MODRINTH_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hashes, algorithm: 'sha1' })
     });
 
-    if (result.canceled || result.filePaths.length === 0) return null;
-    return result.filePaths[0];
-  } catch (err) {
-    console.error('Failed to select crash file:', err);
-    return null;
-  }
-});
-
-// Analyze crash log (supports gameDir auto-scan, specific logPath, or rawContent pasted directly)
-ipcMain.handle('analyze-crash-log', async (event, options) => {
-  try {
-    let logContent = '';
-    let logSource = '';
-    let logDate = new Date();
-    let sourceCategory = 'Tự động';
-
-    // Case 1: Raw content passed directly (e.g. from user clipboard)
-    if (options && typeof options === 'object' && options.rawContent) {
-      logContent = options.rawContent;
-      logSource = options.sourceName || 'Dán từ clipboard';
-      sourceCategory = 'Nội dung dán trực tiếp';
-      logDate = new Date();
-      return parseAndDiagnoseCrashLog(logContent, logSource, logDate, sourceCategory);
+    if (!lookupResp.ok) {
+      return { success: false, error: `Modrinth lookup lỗi (${lookupResp.status})` };
     }
 
-    // Case 2: Specific file path requested
-    const requestedPath = (options && typeof options === 'object') ? options.logPath : null;
-    if (requestedPath && fs.existsSync(requestedPath)) {
-      logSource = requestedPath;
-      logContent = fs.readFileSync(requestedPath, 'utf8');
-      const stat = fs.statSync(requestedPath);
-      logDate = stat.mtime;
-      sourceCategory = requestedPath.includes('tmp') ? 'thư mục tạm (/tmp)' : 'chọn thủ công';
-      return parseAndDiagnoseCrashLog(logContent, logSource, logDate, sourceCategory);
+    const currentVersionsMap = await lookupResp.json();
+    const matchedEntries = Object.entries(currentVersionsMap);
+
+    if (matchedEntries.length === 0) {
+      return { success: true, updates: [], matchedCount: 0 };
     }
 
-    // Case 3: Automatic intelligent multi-source scan
-    const gameDir = typeof options === 'string' ? options : (options ? options.gameDir : null);
-    const candidateLogs = findCandidateCrashLogs(gameDir);
+    // Step 2: Fetch project metadata + versions for matched projects to find newer releases
+    const updates = [];
+    await Promise.all(
+      matchedEntries.map(async ([hash, curVer]) => {
+        const localPath = hashToPack.get(hash);
+        if (!localPath || !curVer?.project_id) return;
 
-    if (candidateLogs.length > 0) {
-      const best = candidateLogs[0];
-      logSource = best.filePath;
-      logContent = fs.readFileSync(best.filePath, 'utf8');
-      logDate = new Date(best.mtime);
-      sourceCategory = best.category;
+        try {
+          const [projResp, versResp] = await Promise.all([
+            fetch(`${MODRINTH_API_BASE}/project/${curVer.project_id}`, { headers: MODRINTH_HEADERS }),
+            fetch(`${MODRINTH_API_BASE}/project/${curVer.project_id}/version`, { headers: MODRINTH_HEADERS })
+          ]);
+          if (!projResp.ok || !versResp.ok) return;
 
-      const diagnosed = parseAndDiagnoseCrashLog(logContent, logSource, logDate, sourceCategory);
-      diagnosed.availableLogs = candidateLogs;
-      return diagnosed;
-    }
+          const project = await projResp.json();
+          const allVersions = await versResp.json();
 
-    return {
-      success: false,
-      error: 'Không tìm thấy file crash-reports, logs hoặc file tạm trong /tmp nào gần đây. Bạn có thể bấm "Chọn file log..." hoặc "Dán log trực tiếp".'
-    };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-});
+          // Filter candidate versions compatible with target gameVersion (or current version's game_versions)
+          const targetVersions = gameVersion
+            ? [gameVersion]
+            : (Array.isArray(curVer.game_versions) ? curVer.game_versions : []);
 
-// Interactive 50/50 Troubleshooter handler
-ipcMain.handle('troubleshoot-bisect', async (event, options) => {
-  const { action, gameDir, verdict } = options;
-  const { modsDir } = resolveGamePaths(gameDir);
+          const candidates = allVersions.filter(v => {
+            if (v.version_type === 'alpha') return false;
+            if (targetVersions.length === 0) return true;
+            return Array.isArray(v.game_versions) && v.game_versions.some(gv => targetVersions.includes(gv));
+          });
 
-  try {
-    if (action === 'start') {
-      const items = fs.readdirSync(modsDir).filter(f => f.endsWith('.jar') || f.endsWith('.jar.disabled'));
-      const originalStates = {};
-      const allMods = [];
-
-      items.forEach(f => {
-        const full = path.join(modsDir, f);
-        const isEnabled = !f.endsWith('.disabled');
-        originalStates[full] = isEnabled;
-        const lower = f.toLowerCase();
-        // Do not disable essential loaders
-        const isEssential = lower.includes('fabric-api') || lower.includes('fabricloader') || lower.includes('quilt') || lower.includes('neoforge');
-        if (!isEssential && isEnabled) {
-          allMods.push(full);
-        }
-      });
-
-      if (allMods.length <= 1) {
-        return { success: false, error: 'Cần có ít nhất 2 mod đang bật (không tính thư viện cốt lõi) để thực hiện chẩn đoán 50/50.' };
-      }
-
-      const half = Math.ceil(allMods.length / 2);
-      const groupA = allMods.slice(0, half);
-      const groupB = allMods.slice(half);
-
-      // Disable group B, keep group A
-      groupB.forEach(p => {
-        if (!p.endsWith('.disabled')) {
-          fs.renameSync(p, p + '.disabled');
-        }
-      });
-
-      bisectSession = {
-        modsDir,
-        originalStates,
-        suspects: allMods,
-        activeGroup: groupA,
-        inactiveGroup: groupB,
-        step: 1
-      };
-
-      return {
-        success: true,
-        step: 1,
-        remainingCount: allMods.length,
-        testingCount: groupA.length,
-        disabledCount: groupB.length
-      };
-    }
-
-    if (action === 'next' && bisectSession) {
-      const { activeGroup, inactiveGroup } = bisectSession;
-      let newSuspects = [];
-
-      if (verdict === 'error_persists') {
-        // Culprit is inside activeGroup
-        newSuspects = activeGroup;
-      } else {
-        // Error is gone -> Culprit was in inactiveGroup
-        newSuspects = inactiveGroup;
-      }
-
-      if (newSuspects.length <= 1) {
-        const culpritPath = newSuspects[0] || activeGroup[0];
-        return {
-          success: true,
-          finished: true,
-          culpritPath,
-          culpritName: path.basename(culpritPath).replace(/\.jar(\.disabled)?$/i, '')
-        };
-      }
-
-      // Halve again
-      const half = Math.ceil(newSuspects.length / 2);
-      const nextActive = newSuspects.slice(0, half);
-      const nextInactive = newSuspects.slice(half);
-
-      // Enable nextActive, disable others in newSuspects
-      nextActive.forEach(p => {
-        const current = p.endsWith('.disabled') ? p : p + '.disabled';
-        if (fs.existsSync(current) && current.endsWith('.disabled')) {
-          const target = current.replace(/\.disabled$/i, '');
-          fs.renameSync(current, target);
-        }
-      });
-
-      nextInactive.forEach(p => {
-        const target = p.endsWith('.disabled') ? p : p + '.disabled';
-        const clean = p.replace(/\.disabled$/i, '');
-        if (fs.existsSync(clean)) {
-          fs.renameSync(clean, clean + '.disabled');
-        }
-      });
-
-      bisectSession.suspects = newSuspects;
-      bisectSession.activeGroup = nextActive;
-      bisectSession.inactiveGroup = nextInactive;
-      bisectSession.step += 1;
-
-      return {
-        success: true,
-        step: bisectSession.step,
-        remainingCount: newSuspects.length,
-        testingCount: nextActive.length,
-        disabledCount: nextInactive.length
-      };
-    }
-
-    if (action === 'restore' && bisectSession) {
-      const { originalStates, modsDir: dir } = bisectSession;
-      const currentItems = fs.readdirSync(dir);
-
-      for (const item of currentItems) {
-        const full = path.join(dir, item);
-        const clean = item.replace(/\.disabled$/i, '');
-        const matchingOriginalKey = Object.keys(originalStates).find(k => path.basename(k).replace(/\.disabled$/i, '') === clean);
-
-        if (matchingOriginalKey) {
-          const wasEnabled = originalStates[matchingOriginalKey];
-          if (wasEnabled && item.endsWith('.disabled')) {
-            fs.renameSync(full, path.join(dir, clean));
-          } else if (!wasEnabled && !item.endsWith('.disabled')) {
-            fs.renameSync(full, path.join(dir, clean + '.disabled'));
+          if (candidates.length > 0) {
+            const latest = candidates[0]; // Modrinth returns newest first
+            if (latest.id !== curVer.id && new Date(latest.date_published) > new Date(curVer.date_published)) {
+              const primaryFile = latest.files?.find(f => f.primary) || latest.files?.[0];
+              if (primaryFile) {
+                updates.push({
+                  localPath,
+                  localFileName: path.basename(localPath),
+                  projectId: project.id,
+                  projectTitle: project.title,
+                  iconUrl: project.icon_url,
+                  currentVersionNumber: curVer.version_number,
+                  latestVersionNumber: latest.version_number,
+                  latestDate: latest.date_published,
+                  gameVersions: latest.game_versions,
+                  downloadUrl: primaryFile.url,
+                  filename: primaryFile.filename,
+                  size: primaryFile.size,
+                  sha1: primaryFile.hashes?.sha1 || ''
+                });
+              }
+            }
           }
-        }
-      }
+        } catch (eProj) {}
+      })
+    );
 
-      bisectSession = null;
-      return { success: true, restored: true };
-    }
-
-    return { success: false, error: 'Thao tác chẩn đoán không hợp lệ hoặc phiên đã kết thúc.' };
+    return { success: true, updates, matchedCount: matchedEntries.length };
   } catch (err) {
     return { success: false, error: err.message };
   }

@@ -31,7 +31,7 @@ export default function ExportOrderModal({
   const generateTextReport = () => {
     const lines = [
       '========================================================================',
-      "Danh sách thứ tự resource pack - Sor3n's Pack",
+      "Danh sách thứ tự resource pack - PackForge",
       `Thời gian xuất: ${new Date().toLocaleString('vi-VN')}`,
       `Thư mục nguồn: ${currentFolder || 'Không xác định'}`,
       `Tổng số pack: ${packs.length} (${enabledCount} đang bật, ${disabledCount} đã tắt)`,
@@ -58,7 +58,7 @@ export default function ExportOrderModal({
   // Generate JSON format
   const generateJsonReport = () => {
     const data = {
-      project: "Sor3n's Pack",
+      project: "PackForge",
       exportedAt: new Date().toISOString(),
       folder: currentFolder,
       totalPacks: packs.length,
@@ -90,7 +90,7 @@ export default function ExportOrderModal({
   const handleSaveFile = async () => {
     setSaveStatus(null);
     if (window.electronAPI && window.electronAPI.exportOrderFile) {
-      const defaultName = activeTab === 'text' ? 'Sor3nPack_ThuTu.txt' : 'Sor3nPack_ThuTu.json';
+      const defaultName = activeTab === 'text' ? 'PackForge_ThuTu.txt' : 'PackForge_ThuTu.json';
       const format = activeTab === 'text' ? 'txt' : 'json';
       const res = await window.electronAPI.exportOrderFile({
         content: currentContent,
@@ -109,7 +109,7 @@ export default function ExportOrderModal({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = activeTab === 'text' ? 'Sor3nPack_ThuTu.txt' : 'Sor3nPack_ThuTu.json';
+      a.download = activeTab === 'text' ? 'PackForge_ThuTu.txt' : 'PackForge_ThuTu.json';
       a.click();
       URL.revokeObjectURL(url);
       setSaveStatus({ success: true, path: a.download });

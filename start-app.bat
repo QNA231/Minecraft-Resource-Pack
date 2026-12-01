@@ -1,5 +1,5 @@
 @echo off
-title Minecraft Resource Pack Studio
+title PackForge
 cd /d "%~dp0"
-echo Khoi dong Minecraft Resource Pack Studio...
+echo Starting PackForge...
 npx electron .

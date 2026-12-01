@@ -1,50 +1,46 @@
-import React, { useState, useMemo } from 'react';
-import { 
-  AlertCircle, 
-  HelpCircle, 
-  Search, 
-  CheckCircle2, 
-  Eye, 
-  Filter, 
-  Box, 
-  Sword, 
-  Palette, 
-  Volume2, 
+import React, { useState, useMemo, useEffect } from 'react';
+import {
+  HelpCircle,
+  Search,
+  CheckCircle2,
+  Eye,
+  Box,
+  Sword,
+  Palette,
+  Volume2,
   Ghost,
   ChevronDown,
   ChevronUp,
-  X
+  X,
+  ArrowUpRight,
+  Columns2
 } from 'lucide-react';
+import { isJunkOrNonPreviewable, classifyAssetCategory } from '../utils/packAssetUtils';
 
-export default function ConflictMatrix({ 
-  packs, 
+export default function ConflictMatrix({
+  packs,
   activeAsset,
-  onSelectAssetForPreview 
+  onSelectAssetForPreview,
+  onFetchAsset,
+  onPromotePackAbove
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
-  // Default CLOSED as requested by user
   const [showExplanation, setShowExplanation] = useState(false);
+  const [displayLimit, setDisplayLimit] = useState(100);
 
-  // Filter out non-previewable, junk and metadata files
-  const isJunkOrNonPreviewable = (p) => {
-    const l = p.toLowerCase();
-    if (l.includes('__macosx') || l.includes('.ds_store') || l.includes('/._') || l.startsWith('._')) return true;
-    if (l.endsWith('.lang') || l.endsWith('.txt') || l.endsWith('.md') || l.includes('readme')) return true;
-    if (l.endsWith('.fsh') || l.endsWith('.vsh') || l.endsWith('.glsl') || l.endsWith('.properties') || l.endsWith('.rpo')) return true;
-    if (l.endsWith('.mcmeta') || l.endsWith('.bbmodel') || l.endsWith('.schematic') || l.endsWith('.nbt') || l.endsWith('.dat')) return true;
-    if (l.endsWith('.jem') || l.endsWith('.jpm') || l.endsWith('.json') || l.endsWith('.ini')) return true;
-    return false;
-  };
+  // Side-by-side comparison state
+  const [compareItem, setCompareItem] = useState(null);
+  const [selectedLoserIdx, setSelectedLoserIdx] = useState(0);
+  const [compareImages, setCompareImages] = useState({ winner: null, loser: null, loading: false });
 
-  // Compute conflicts ONLY between different packs
-  const { conflicts, totalOverwrittenFiles } = useMemo(() => {
+  // Compute conflicts ONLY between different enabled packs
+  const { conflicts } = useMemo(() => {
     const fileMap = new Map();
     const enabledPacks = packs.filter(p => p.enabled);
 
     enabledPacks.forEach((pack, priorityIndex) => {
-      // Deduplicate file list inside the same pack
-      const uniqueFiles = new Set(pack.files.map(f => f.replace(/\\/g, '/')));
+      const uniqueFiles = new Set((pack.files || []).map(f => f.replace(/\\/g, '/')));
 
       uniqueFiles.forEach(filePath => {
         if (isJunkOrNonPreviewable(filePath)) return;
@@ -58,7 +54,6 @@ export default function ConflictMatrix({
           });
         }
 
-        // Avoid adding the same pack multiple times
         const occs = fileMap.get(lower).occurrences;
         if (!occs.some(o => o.packId === pack.id)) {
           occs.push({
@@ -71,22 +66,12 @@ export default function ConflictMatrix({
     });
 
     const conflictList = [];
-    let overwrittenCount = 0;
-
     fileMap.forEach((val, lowerPath) => {
-      // ONLY A CONFLICT IF 2 OR MORE DIFFERENT PACKS HAVE THIS FILE!
       if (val.occurrences.length > 1) {
         val.occurrences.sort((a, b) => a.priorityIndex - b.priorityIndex);
         const winner = val.occurrences[0];
         const losers = val.occurrences.slice(1);
-        overwrittenCount += losers.length;
-
-        let category = 'other';
-        if (lowerPath.includes('/textures/block/') || lowerPath.includes('/models/block/')) category = 'block';
-        else if (lowerPath.includes('/textures/item/') || lowerPath.includes('/models/item/')) category = 'item';
-        else if (lowerPath.includes('/textures/entity/') || lowerPath.includes('/optifine/cem/') || lowerPath.includes('/entity_model_features/')) category = 'entity';
-        else if (lowerPath.includes('/textures/gui/')) category = 'gui';
-        else if (lowerPath.includes('/sounds/') || lowerPath.endsWith('.ogg')) category = 'sound';
+        const category = classifyAssetCategory(lowerPath);
 
         conflictList.push({
           path: val.originalPath,
@@ -99,38 +84,79 @@ export default function ConflictMatrix({
       }
     });
 
-    return {
-      conflicts: conflictList,
-      totalOverwrittenFiles: overwrittenCount
-    };
+    return { conflicts: conflictList };
   }, [packs]);
 
-  // Filter conflicts based on search and category
   const filteredConflicts = useMemo(() => {
+    const q = searchTerm.toLowerCase();
     return conflicts.filter((item) => {
-      const matchSearch = item.path.toLowerCase().includes(searchTerm.toLowerCase());
+      const matchSearch = !q || item.lowerPath.includes(q);
       const matchCategory = categoryFilter === 'all' || item.category === categoryFilter;
       return matchSearch && matchCategory;
     });
   }, [conflicts, searchTerm, categoryFilter]);
 
+  // Fetch side-by-side preview textures when compareItem or selectedLoserIdx changes
+  useEffect(() => {
+    if (!compareItem || !onFetchAsset || !compareItem.lowerPath.endsWith('.png')) {
+      setCompareImages({ winner: null, loser: null, loading: false });
+      return;
+    }
+
+    const loser = compareItem.losers[selectedLoserIdx] || compareItem.losers[0];
+    if (!loser) return;
+
+    let cancelled = false;
+    setCompareImages({ winner: null, loser: null, loading: true });
+
+    Promise.all([
+      onFetchAsset(compareItem.winner.packId, compareItem.path),
+      onFetchAsset(loser.packId, compareItem.path)
+    ])
+      .then(([wRes, lRes]) => {
+        if (cancelled) return;
+        setCompareImages({
+          winner: wRes?.data || null,
+          loser: lRes?.data || null,
+          loading: false
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setCompareImages({ winner: null, loser: null, loading: false });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [compareItem, selectedLoserIdx]);
+
+  const handleOpenCompare = (item) => {
+    if (compareItem && compareItem.lowerPath === item.lowerPath) {
+      setCompareItem(null);
+      return;
+    }
+    setSelectedLoserIdx(0);
+    setCompareItem(item);
+    onSelectAssetForPreview(item.path, item.winner.packId);
+  };
+
   return (
-    <div className="flex flex-col h-full bg-[#121316] select-none">
+    <div className="flex flex-col h-full bg-[var(--bg-app)] select-none transition-colors">
       {/* Header controls & Quick filters */}
-      <div className="p-3 border-b border-[#2a2d36] bg-[#16181d] space-y-2.5">
+      <div className="p-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-2.5">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center space-x-2">
-            <span className="font-bold text-gray-200 text-xs tracking-wide">
-              Bảng phân tích xung đột (Conflicts)
+            <span className="font-bold text-[var(--text-primary)] text-xs tracking-wide">
+              Bảng phân tích xung đột
             </span>
-            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+            <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
               {conflicts.length.toLocaleString()} tài nguyên trùng
             </span>
           </div>
 
           <button
             onClick={() => setShowExplanation(!showExplanation)}
-            className="flex items-center space-x-1 text-[11px] text-gray-400 hover:text-emerald-400 transition"
+            className="flex items-center space-x-1 text-[11px] text-[var(--text-secondary)] hover:text-emerald-500 transition cursor-pointer"
           >
             <HelpCircle className="w-3.5 h-3.5" />
             <span>Giải thích cơ chế</span>
@@ -138,24 +164,20 @@ export default function ConflictMatrix({
           </button>
         </div>
 
-        {/* Friendly explanation guide box (Default closed) */}
         {showExplanation && (
-          <div className="p-3 rounded-lg bg-[#1a1d24] border border-[#2f3340] text-xs text-gray-300 space-y-1.5 leading-relaxed">
-            <div className="font-semibold text-emerald-400 flex items-center space-x-1.5">
-              <span>💡 Cơ chế hoạt động của Minecraft và ứng dụng khi có file trùng:</span>
+          <div className="p-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] space-y-1.5 leading-relaxed">
+            <div className="font-semibold text-emerald-400">
+              Cơ chế xử lý tệp trùng giữa các pack:
             </div>
-            <ul className="list-disc list-inside space-y-1 text-gray-400 text-[11px] pl-1">
+            <ul className="list-disc list-inside space-y-1 text-[11px] pl-1">
               <li>
-                <strong className="text-emerald-300">Pack ở trên (Được chọn / Thắng thế):</strong> Là pack có số thứ tự nhỏ hơn (ưu tiên cao hơn). Texture/model của pack này sẽ được hiển thị trong game.
+                <strong className="text-emerald-300">Pack thắng thế:</strong> Pack có số thứ tự nhỏ hơn nằm ở trên sẽ hiển thị trong game.
               </li>
               <li>
-                <strong className="text-red-300">Pack ở dưới (Bị ghi đè / Bỏ qua):</strong> Texture của các pack này bị pack trên che khuất, không xuất hiện trong game.
+                <strong className="text-red-300">Pack bị ghi đè:</strong> Tệp của pack dưới bị che khuất và sẽ tự động được dọn bỏ khi gộp pack.
               </li>
               <li>
-                <strong className="text-amber-300">Khi gộp (Bake) pack:</strong> Ứng dụng chỉ lấy file của pack thắng thế và bỏ qua file trùng của các pack dưới. Nhờ đó pack sau khi gộp sẽ rất nhẹ, không bị lỗi và nạp game trong tích tắc!
-              </li>
-              <li>
-                <strong className="text-blue-300">Lưu ý:</strong> Bảng này chỉ liệt kê các file bị trùng giữa 2 pack trở lên. Để xem <em>toàn bộ mọi vật phẩm khác trong game</em> (táo, thức ăn, thuốc, sách phép, khiên, giáp...), hãy bấm sang tab <strong>"Kho tài nguyên hợp nhất"</strong>!
+                <strong className="text-blue-300">So sánh nhanh:</strong> Bấm nút so sánh trên bất kỳ dòng nào để xem hai bản song song và đẩy pack bạn thích lên trên chỉ với 1 bấm.
               </li>
             </ul>
           </div>
@@ -163,19 +185,22 @@ export default function ConflictMatrix({
 
         {/* Search & Categories */}
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-gray-400" />
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-[var(--text-muted)]" />
             <input
               type="text"
-              placeholder="Tìm file tài nguyên trùng (torch, sword, creeper)..."
+              placeholder="Tìm tệp trùng..."
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-8 pr-8 py-1.5 rounded-md bg-[#1f2229] border border-[#323642] text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-emerald-500/50"
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setDisplayLimit(100);
+              }}
+              className="w-full pl-8 pr-8 py-1.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-emerald-500/60"
             />
             {searchTerm && (
               <button
                 onClick={() => setSearchTerm('')}
-                className="absolute right-2.5 top-2 text-gray-400 hover:text-gray-200 p-0.5"
+                className="absolute right-2.5 top-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] p-0.5 cursor-pointer"
                 title="Xóa tìm kiếm"
               >
                 <X className="w-3.5 h-3.5" />
@@ -183,24 +208,27 @@ export default function ConflictMatrix({
             )}
           </div>
 
-          <div className="flex items-center space-x-1 bg-[#1f2229] p-1 rounded-md border border-[#323642] shrink-0 overflow-x-auto">
+          <div className="flex items-center space-x-1 bg-[var(--bg-elevated)] p-1 rounded-md border border-[var(--border-subtle)] shrink-0 overflow-x-auto">
             {[
               { id: 'all', label: 'Tất cả' },
               { id: 'block', icon: Box, label: 'Khối' },
               { id: 'item', icon: Sword, label: 'Vật phẩm' },
               { id: 'entity', icon: Ghost, label: 'Thực thể' },
-              { id: 'gui', icon: Palette, label: 'GUI' },
+              { id: 'gui', icon: Palette, label: 'Giao diện' },
               { id: 'sound', icon: Volume2, label: 'Âm thanh' }
             ].map((tab) => {
               const Icon = tab.icon;
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setCategoryFilter(tab.id)}
-                  className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-medium transition shrink-0 ${
+                  onClick={() => {
+                    setCategoryFilter(tab.id);
+                    setDisplayLimit(100);
+                  }}
+                  className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-medium transition shrink-0 cursor-pointer ${
                     categoryFilter === tab.id
-                      ? 'bg-emerald-600 text-white shadow'
-                      : 'text-gray-400 hover:text-gray-200'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {Icon && <Icon className="w-3 h-3" />}
@@ -212,89 +240,227 @@ export default function ConflictMatrix({
         </div>
       </div>
 
+      {/* Side-by-Side Visual Comparator Drawer */}
+      {compareItem && (
+        <div className="mx-3 mt-3 p-3 rounded-xl bg-[var(--bg-elevated)] border border-emerald-500/40 shadow-sm space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center space-x-1.5 min-w-0">
+              <Columns2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span className="text-xs font-semibold font-mono truncate text-[var(--text-primary)]">
+                {compareItem.path}
+              </span>
+            </div>
+            <button
+              onClick={() => setCompareItem(null)}
+              className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              title="Đóng so sánh"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {compareItem.losers.length > 1 && (
+            <div className="flex items-center space-x-1 flex-wrap gap-1 text-[10px]">
+              <span className="text-[var(--text-secondary)]">So sánh với pack bị đè:</span>
+              {compareItem.losers.map((l, idx) => (
+                <button
+                  key={l.packId}
+                  onClick={() => setSelectedLoserIdx(idx)}
+                  className={`px-2 py-0.5 rounded border transition cursor-pointer ${
+                    selectedLoserIdx === idx
+                      ? 'bg-blue-500/20 border-blue-500/40 text-blue-300 font-semibold'
+                      : 'bg-[var(--bg-app)] border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  #{l.priorityIndex + 1} {l.packName}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {compareItem.lowerPath.endsWith('.png') ? (
+            <div className="grid grid-cols-2 gap-3">
+              {/* Winner side */}
+              <div className="p-2.5 rounded-lg bg-[var(--bg-app)] border border-emerald-500/30 flex flex-col items-center space-y-1.5">
+                <span className="text-[10px] font-semibold text-emerald-400 truncate max-w-full">
+                  Đang thắng (#{compareItem.winner.priorityIndex + 1} {compareItem.winner.packName})
+                </span>
+                <div className="w-16 h-16 rounded bg-[var(--bg-muted)] border border-[var(--border-subtle)] flex items-center justify-center overflow-hidden">
+                  {compareImages.loading ? (
+                    <span className="text-[10px] text-[var(--text-muted)]">...</span>
+                  ) : compareImages.winner ? (
+                    <img src={compareImages.winner} alt="" className="w-14 h-14 object-contain pixelated" />
+                  ) : (
+                    <span className="text-[10px] text-[var(--text-muted)]">Trống</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Loser side */}
+              {(() => {
+                const loser = compareItem.losers[selectedLoserIdx] || compareItem.losers[0];
+                return (
+                  <div className="p-2.5 rounded-lg bg-[var(--bg-app)] border border-red-500/25 flex flex-col items-center space-y-1.5">
+                    <span className="text-[10px] font-semibold text-red-400 truncate max-w-full">
+                      Bị ghi đè (#{loser.priorityIndex + 1} {loser.packName})
+                    </span>
+                    <div className="w-16 h-16 rounded bg-[var(--bg-muted)] border border-[var(--border-subtle)] flex items-center justify-center overflow-hidden">
+                      {compareImages.loading ? (
+                        <span className="text-[10px] text-[var(--text-muted)]">...</span>
+                      ) : compareImages.loser ? (
+                        <img src={compareImages.loser} alt="" className="w-14 h-14 object-contain pixelated" />
+                      ) : (
+                        <span className="text-[10px] text-[var(--text-muted)]">Trống</span>
+                      )}
+                    </div>
+                    {onPromotePackAbove && (
+                      <button
+                        onClick={() => {
+                          onPromotePackAbove(loser.packId, compareItem.winner.packId);
+                          setCompareItem(null);
+                        }}
+                        className="flex items-center space-x-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold transition cursor-pointer"
+                      >
+                        <ArrowUpRight className="w-3 h-3" />
+                        <span>Đưa lên ưu tiên trên pack thắng</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          ) : (
+            <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+              <span>Tệp không phải ảnh `.png` — bạn có thể đưa pack bị đè lên ưu tiên nếu muốn:</span>
+              {onPromotePackAbove && compareItem.losers[0] && (
+                <button
+                  onClick={() => {
+                    const loser = compareItem.losers[selectedLoserIdx] || compareItem.losers[0];
+                    onPromotePackAbove(loser.packId, compareItem.winner.packId);
+                    setCompareItem(null);
+                  }}
+                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold cursor-pointer"
+                >
+                  Đưa #{(compareItem.losers[selectedLoserIdx] || compareItem.losers[0]).priorityIndex + 1} lên trên
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Conflict List Table */}
       <div className="flex-1 overflow-y-auto p-3 space-y-2">
         {filteredConflicts.length === 0 ? (
-          <div className="text-center py-16 text-gray-500 text-xs">
-            {conflicts.length === 0 
-              ? 'Không có xung đột nào giữa các pack đang chọn.' 
-              : 'Không có tài nguyên trùng lặp nào khớp với bộ lọc tìm kiếm.'}
+          <div className="text-center py-16 text-[var(--text-muted)] text-xs">
+            {conflicts.length === 0
+              ? 'Không có xung đột nào giữa các pack đang chọn.'
+              : 'Không có tài nguyên trùng lặp nào khớp với bộ lọc.'}
           </div>
         ) : (
-          filteredConflicts.slice(0, 150).map((item) => {
-            const isCurrentlySelected = activeAsset && activeAsset.path.toLowerCase() === item.path.toLowerCase();
+          <>
+            {filteredConflicts.slice(0, displayLimit).map((item) => {
+              const isCurrentlySelected = activeAsset && activeAsset.path.toLowerCase() === item.lowerPath;
+              const isComparing = compareItem && compareItem.lowerPath === item.lowerPath;
 
-            return (
-              <div
-                key={item.path}
-                className={`p-3 rounded-lg border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                  isCurrentlySelected
-                    ? 'border-2 border-emerald-500 bg-[#1e222a] shadow-lg shadow-emerald-950/30 ring-1 ring-emerald-500/50'
-                    : 'border-[#282b36] bg-[#1a1c22] hover:border-[#383d4c] hover:bg-[#1e2028]'
-                }`}
-              >
-                {/* File info */}
-                <div className="space-y-1.5 flex-1 min-w-0">
-                  <div className="flex items-center space-x-2">
-                    <span className="font-mono text-xs font-semibold text-gray-200 truncate select-text">
-                      {item.path}
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#252833] text-gray-400 border border-[#333745] capitalize shrink-0">
-                      {item.category}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center space-x-2 flex-wrap gap-y-1">
-                    {/* Winner Pack */}
-                    <div className="flex items-center space-x-1 text-[11px]">
-                      <span className="text-gray-400">Được chọn:</span>
-                      <span className="flex items-center space-x-1 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-medium">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span className="truncate max-w-[200px]">
-                          #{item.winner.priorityIndex + 1} {item.winner.packName}
-                        </span>
+              return (
+                <div
+                  key={item.path}
+                  className={`p-3 rounded-lg border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    isCurrentlySelected
+                      ? 'border-2 border-emerald-500 bg-[var(--bg-elevated)] shadow-sm'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]'
+                  }`}
+                >
+                  {/* File info */}
+                  <div className="space-y-1.5 flex-1 min-w-0">
+                    <div className="flex items-center space-x-2">
+                      <span
+                        onClick={() => onSelectAssetForPreview(item.path, item.winner.packId)}
+                        className="font-mono text-xs font-semibold text-[var(--text-primary)] hover:text-emerald-500 truncate select-text cursor-pointer"
+                      >
+                        {item.path}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--bg-muted)] text-[var(--text-secondary)] border border-[var(--border-subtle)] capitalize shrink-0">
+                        {item.category}
                       </span>
                     </div>
 
-                    {/* Loser Packs */}
-                    {item.losers.length > 0 && (
+                    <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                       <div className="flex items-center space-x-1 text-[11px]">
-                        <span className="text-gray-500">Bị ghi đè:</span>
-                        <div className="flex items-center space-x-1 flex-wrap gap-1">
-                          {item.losers.slice(0, 3).map((l) => (
-                            <span 
-                              key={l.packId} 
-                              className="px-1.5 py-0.5 rounded bg-red-500/10 text-red-400 border border-red-500/20 text-[10px] truncate max-w-[140px]"
-                            >
-                              #{l.priorityIndex + 1} {l.packName}
-                            </span>
-                          ))}
-                          {item.losers.length > 3 && (
-                            <span className="text-[10px] text-gray-500">
-                              +{item.losers.length - 3} pack nữa
-                            </span>
-                          )}
-                        </div>
+                        <span className="text-[var(--text-muted)]">Thắng:</span>
+                        <span className="flex items-center space-x-1 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/25 font-medium">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span className="truncate max-w-[180px]">
+                            #{item.winner.priorityIndex + 1} {item.winner.packName}
+                          </span>
+                        </span>
                       </div>
-                    )}
+
+                      {item.losers.length > 0 && (
+                        <div className="flex items-center space-x-1 text-[11px]">
+                          <span className="text-[var(--text-muted)]">Bị đè:</span>
+                          <div className="flex items-center space-x-1 flex-wrap gap-1">
+                            {item.losers.slice(0, 3).map((l) => (
+                              <span
+                                key={l.packId}
+                                className="px-1.5 py-0.5 rounded bg-red-500/10 text-red-400 border border-red-500/20 text-[10px] truncate max-w-[130px]"
+                              >
+                                #{l.priorityIndex + 1} {l.packName}
+                              </span>
+                            ))}
+                            {item.losers.length > 3 && (
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                +{item.losers.length - 3}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Single action button per row (preview/compare) */}
+                  <div className="flex items-center space-x-1.5 shrink-0">
+                    <button
+                      onClick={() => handleOpenCompare(item)}
+                      className={`flex items-center space-x-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
+                        isComparing
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-[var(--bg-muted)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border border-[var(--border-subtle)]'
+                      }`}
+                      title="So sánh ảnh giữa pack thắng và pack bị đè"
+                    >
+                      <Columns2 className="w-3.5 h-3.5" />
+                      <span>So sánh</span>
+                    </button>
+                    <button
+                      onClick={() => onSelectAssetForPreview(item.path, item.winner.packId)}
+                      className={`p-1.5 rounded-md transition cursor-pointer ${
+                        isCurrentlySelected
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-[var(--bg-muted)] hover:bg-emerald-600 hover:text-white text-[var(--text-secondary)] border border-[var(--border-subtle)]'
+                      }`}
+                      title="Xem trước 3d"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
+              );
+            })}
 
-                {/* Preview Trigger Button */}
+            {filteredConflicts.length > displayLimit && (
+              <div className="text-center pt-2">
                 <button
-                  onClick={() => onSelectAssetForPreview(item.path, item.winner.packId)}
-                  className={`flex items-center space-x-1 px-3 py-1.5 rounded-md text-xs font-medium transition shrink-0 ${
-                    isCurrentlySelected
-                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-950/40'
-                      : 'bg-[#252833] hover:bg-emerald-600/80 text-gray-300 hover:text-white border border-[#383d4c]'
-                  }`}
+                  onClick={() => setDisplayLimit(prev => prev + 100)}
+                  className="px-4 py-1.5 rounded-md bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-strong)] text-xs text-[var(--text-primary)] font-medium transition cursor-pointer"
                 >
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>Xem Preview</span>
+                  Xem thêm ({filteredConflicts.length - displayLimit} mục còn lại)
                 </button>
               </div>
-            );
-          })
+            )}
+          </>
         )}
       </div>
     </div>

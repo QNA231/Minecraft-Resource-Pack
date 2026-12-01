@@ -7,24 +7,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getPackAsset: (packPath, relativePath) => ipcRenderer.invoke('get-pack-asset', { packPath, relativePath }),
   savePackOrder: (folder, fileNames) => ipcRenderer.invoke('save-pack-order', { folder, fileNames }),
   exportOrderFile: (data) => ipcRenderer.invoke('export-order-file', data),
-  analyzePacksBloat: (options) => ipcRenderer.invoke('analyze-packs-bloat', options),
+  importPackFiles: (data) => ipcRenderer.invoke('import-pack-files', data),
   bakePacks: (options) => ipcRenderer.invoke('bake-packs', options),
   selectFolder: (defaultPath) => ipcRenderer.invoke('select-folder', defaultPath),
   selectSaveFile: (options) => ipcRenderer.invoke('select-save-file', options),
   openPath: (fullPath) => ipcRenderer.invoke('open-path', fullPath),
-  
-  // Mod Studio APIs
-  scanMods: (gameDir) => ipcRenderer.invoke('scan-mods', gameDir),
-  toggleMod: (data) => ipcRenderer.invoke('toggle-mod', data),
-  batchToggleMods: (data) => ipcRenderer.invoke('batch-toggle-mods', data),
-  readModConfig: (data) => ipcRenderer.invoke('read-mod-config', data),
-  saveModConfig: (data) => ipcRenderer.invoke('save-mod-config', data),
-  selectConfigDir: (defaultPath) => ipcRenderer.invoke('select-config-dir', defaultPath),
-  initSampleConfigs: (gameDir) => ipcRenderer.invoke('init-sample-configs', gameDir),
-  analyzeCrashLog: (options) => ipcRenderer.invoke('analyze-crash-log', options),
-  selectCrashFile: () => ipcRenderer.invoke('select-crash-file'),
-  getAvailableCrashLogs: (gameDir) => ipcRenderer.invoke('get-available-crash-logs', gameDir),
-  troubleshootBisect: (data) => ipcRenderer.invoke('troubleshoot-bisect', data),
+  openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
+
+  // Modrinth Resource Pack Hub APIs
+  modrinthSearch: (options) => ipcRenderer.invoke('modrinth-search', options),
+  modrinthProjectDetails: (options) => ipcRenderer.invoke('modrinth-project-details', options),
+  modrinthDownloadPack: (options) => ipcRenderer.invoke('modrinth-download-pack', options),
+  modrinthCheckUpdates: (options) => ipcRenderer.invoke('modrinth-check-updates', options),
 
   onBakeProgress: (callback) => {
     const subscription = (event, data) => callback(data);

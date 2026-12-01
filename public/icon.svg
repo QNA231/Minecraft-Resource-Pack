@@ -1,0 +1,27 @@
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="pf-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#162220" />
+      <stop offset="100%" stop-color="#10151b" />
+    </linearGradient>
+    <linearGradient id="pf-top" x1="16" y1="12" x2="48" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6ee7b7" />
+      <stop offset="100%" stop-color="#10b981" />
+    </linearGradient>
+    <linearGradient id="pf-left" x1="14" y1="24" x2="32" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#065f46" />
+    </linearGradient>
+    <linearGradient id="pf-right" x1="32" y1="24" x2="50" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14b8a6" />
+      <stop offset="100%" stop-color="#0f766e" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#pf-bg)" stroke="#34d399" stroke-opacity="0.35" stroke-width="1.5" />
+  <path d="M14 40L32 50L50 40" stroke="#10b981" stroke-opacity="0.45" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M14 45L32 55L50 45" stroke="#34d399" stroke-opacity="0.25" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M32 11L50 21L32 31L14 21L32 11Z" fill="url(#pf-top)" />
+  <path d="M14 21L32 31V44L14 34V21Z" fill="url(#pf-left)" />
+  <path d="M50 21L32 31V44L50 34V21Z" fill="url(#pf-right)" />
+  <circle cx="48" cy="14" r="2.2" fill="#fbbf24" />
+</svg>

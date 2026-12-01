@@ -1,7 +1,13 @@
 {
-  "name": "minecraft-pack-studio",
+  "name": "packforge",
   "version": "1.0.0",
-  "description": "Desktop app to preview, reorder, resolve conflicts, and merge Minecraft resource packs",
+  "description": "Desktop app to preview, reorder, resolve conflicts, download from Modrinth, and merge Minecraft resource packs",
+  "author": "QNA231",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/QNA231/Minecraft-Resource-Pack.git"
+  },
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
@@ -10,13 +16,13 @@
     "start": "electron .",
     "electron:start": "electron .",
     "app": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron .\"",
-    "dist:linux": "npm run build && electron-builder --linux tar.gz dir",
-    "dist:linux:all": "npm run build && electron-builder --linux AppImage rpm tar.gz dir",
-    "dist:win": "npm run build && electron-builder --win dir"
+    "dist:linux": "npm run build && electron-builder --linux AppImage tar.gz",
+    "dist:win": "npm run build && electron-builder --win nsis portable",
+    "dist:mac": "npm run build && electron-builder --mac dmg zip"
   },
   "build": {
-    "appId": "com.minecraft.packstudio",
-    "productName": "Minecraft Resource Pack Studio",
+    "appId": "com.qna231.packforge",
+    "productName": "PackForge",
     "directories": {
       "output": "release"
     },
@@ -27,24 +33,38 @@
     ],
     "linux": {
       "target": [
-        "tar.gz",
-        "dir"
+        "AppImage",
+        "tar.gz"
       ],
+      "icon": "electron/icon.png",
       "category": "Game",
-      "maintainer": "Sor3n",
-      "synopsis": "Studio preview and merge Minecraft resource packs"
+      "maintainer": "QNA231",
+      "synopsis": "PackForge - Preview, resolve conflicts, and merge Minecraft resource packs"
     },
     "win": {
       "target": [
-        "dir"
-      ]
+        "nsis",
+        "portable"
+      ],
+      "icon": "electron/icon.png"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "electron/icon.png",
+      "category": "public.app-category.games"
     }
   },
   "dependencies": {
     "adm-zip": "^0.5.16",
+    "animejs": "^4.5.0",
     "clsx": "^2.1.1",
+    "dompurify": "^3.5.0",
     "fflate": "^0.8.2",
     "lucide-react": "^0.475.0",
+    "marked": "^18.4.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwind-merge": "^3.0.1",

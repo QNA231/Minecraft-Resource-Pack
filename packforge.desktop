@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=PackForge
+Comment=Minecraft resource pack merger and 3d previewer
+Exec=bash -c "cd $(dirname %k) && ./start.sh"
+Icon=packforge
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+Keywords=Minecraft;ResourcePack;Texture;PackForge;

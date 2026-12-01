@@ -1,30 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import Navbar from './components/Navbar';
 import PackList from './components/PackList';
 import ConflictMatrix from './components/ConflictMatrix';
-import Viewer3D from './components/Viewer3D';
 import TextureBrowser from './components/TextureBrowser';
-import BakeModal from './components/BakeModal';
-import ExportOrderModal from './components/ExportOrderModal';
-import ModStudio from './components/ModStudio';
-import { Layers, AlertTriangle, Eye, Box, ListTree } from 'lucide-react';
+import { AlertTriangle, Box, ListTree, Loader2, Globe, PanelRightClose, PanelRightOpen, CheckCircle2 } from 'lucide-react';
+
+const Viewer3D = lazy(() => import('./components/Viewer3D'));
+const BakeModal = lazy(() => import('./components/BakeModal'));
+const ExportOrderModal = lazy(() => import('./components/ExportOrderModal'));
+const ModrinthBrowser = lazy(() => import('./components/ModrinthBrowser'));
 
 export default function App() {
-  const [studioMode, setStudioModeState] = useState(() => {
-    try {
-      return localStorage.getItem('mc_active_studio_mode') || 'mods';
-    } catch (e) {
-      return 'mods';
-    }
-  });
-
-  const setStudioMode = (mode) => {
-    setStudioModeState(mode);
-    try {
-      localStorage.setItem('mc_active_studio_mode', mode);
-    } catch (e) {}
-  };
-
   const [currentFolder, setCurrentFolder] = useState(() => {
     try {
       return localStorage.getItem('mc_last_pack_dir') || '';
@@ -33,39 +19,99 @@ export default function App() {
     }
   });
 
-  const [gameDir, setGameDir] = useState(() => {
-    try {
-      const saved = localStorage.getItem('mc_last_game_dir');
-      if (saved) return saved;
-      const packDir = localStorage.getItem('mc_last_pack_dir');
-      if (packDir && packDir.toLowerCase().includes('mods')) return packDir;
-      return 'D:\\Downloads\\mods';
-    } catch (e) {
-      return 'D:\\Downloads\\mods';
-    }
-  });
   const [packs, setPacks] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
 
-  // Active view tab in middle panel: 'conflicts' or 'browser'
+  // Active view tab in middle panel: 'conflicts' | 'browser' | 'modrinth'
   const [middleTab, setMiddleTab] = useState('conflicts');
 
-  // Active asset selected for 3D/2D preview
+  // Resizable & collapsible Bento workspace panels
+  const [leftWidth, setLeftWidth] = useState(() => {
+    try {
+      return Number(localStorage.getItem('mc_left_width')) || 336;
+    } catch (e) {
+      return 336;
+    }
+  });
+  const [rightWidth, setRightWidth] = useState(() => {
+    try {
+      return Number(localStorage.getItem('mc_right_width')) || 400;
+    } catch (e) {
+      return 400;
+    }
+  });
+  const [isPreviewOpen, setIsPreviewOpen] = useState(true);
+
+  // Toast notification state
+  const [toast, setToast] = useState(null);
+  const toastTimerRef = useRef(null);
+
+  const showToast = (message, type = 'success') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ message, type });
+    toastTimerRef.current = setTimeout(() => setToast(null), 3200);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const handleSelectMiddleTab = (tab) => {
+    setMiddleTab(tab);
+    if (tab === 'modrinth') {
+      setIsPreviewOpen(false);
+    }
+  };
+
+  const startResizeLeft = (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const origW = leftWidth;
+    let latest = origW;
+    const onMove = (ev) => {
+      latest = Math.min(460, Math.max(270, origW + (ev.clientX - startX)));
+      setLeftWidth(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      try {
+        localStorage.setItem('mc_left_width', String(latest));
+      } catch (err) {}
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startResizeRight = (e) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const origW = rightWidth;
+    let latest = origW;
+    const onMove = (ev) => {
+      latest = Math.min(560, Math.max(320, origW - (ev.clientX - startX)));
+      setRightWidth(latest);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      try {
+        localStorage.setItem('mc_right_width', String(latest));
+      } catch (err) {}
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Active asset selected for 3d/2d preview
   const [activeAsset, setActiveAsset] = useState(null);
-
-  // Bake modal state
   const [isBakeOpen, setIsBakeOpen] = useState(false);
-
-  // Export order modal state
   const [isExportOpen, setIsExportOpen] = useState(false);
 
-  const [modRefreshTick, setModRefreshTick] = useState(0);
-
-  // Scan folder for packs
   const loadPacks = async (folder) => {
     setLoading(true);
-    setError(null);
     try {
       if (window.electronAPI) {
         const res = await window.electronAPI.scanPacks(folder);
@@ -75,27 +121,10 @@ export default function App() {
           try {
             localStorage.setItem('mc_last_pack_dir', res.folder);
           } catch (e) {}
-        } else {
-          setError(res.error || 'Không thể quét thư mục');
         }
-      } else {
-        // Mock fallback for browser testing if opened outside Electron
-        setPacks([
-          {
-            id: 'fa-base',
-            name: 'FreshAnimations_v1.10.5',
-            fileName: 'FreshAnimations_v1.10.5.zip',
-            path: 'FreshAnimations_v1.10.5.zip',
-            size: 15000000,
-            packFormat: 97.1,
-            fileCount: 420,
-            files: ['assets/minecraft/textures/entity/creeper/creeper.png', 'assets/minecraft/optifine/cem/creeper.jem'],
-            enabled: true
-          }
-        ]);
       }
     } catch (err) {
-      setError(err.message);
+      console.error('Failed to scan packs:', err);
     } finally {
       setLoading(false);
     }
@@ -104,95 +133,45 @@ export default function App() {
   useEffect(() => {
     const initFolders = async () => {
       let packTarget = currentFolder;
-      let modTarget = gameDir;
-
-      if (window.electronAPI && window.electronAPI.getInitialPaths) {
+      if (window.electronAPI?.getInitialPaths) {
         try {
           const initPaths = await window.electronAPI.getInitialPaths();
-          if (initPaths) {
-            if (!packTarget && initPaths.defaultPackDir) {
-              packTarget = initPaths.defaultPackDir;
-            }
-            if (!modTarget && initPaths.defaultGameDir) {
-              modTarget = initPaths.defaultGameDir;
-            }
+          if (!packTarget && initPaths?.defaultPackDir) {
+            packTarget = initPaths.defaultPackDir;
           }
         } catch (e) {}
       }
-
-      // If pack target path points directly to mods folder, prioritize mod target and switch to mods
-      if (packTarget && (packTarget.toLowerCase().endsWith('mods') || packTarget.toLowerCase().includes('mods'))) {
-        modTarget = packTarget;
-        setStudioMode('mods');
-      }
-
       if (packTarget) {
         setCurrentFolder(packTarget);
         loadPacks(packTarget);
-      }
-      if (modTarget) {
-        setGameDir(modTarget);
       }
     };
     initFolders();
   }, []);
 
   const handleSelectFolder = async () => {
-    if (window.electronAPI) {
-      const defaultToOpen = studioMode === 'mods' ? (gameDir || currentFolder) : currentFolder;
-      const res = await window.electronAPI.selectFolder(defaultToOpen);
-      if (!res) return;
-
-      const chosen = typeof res === 'object' ? res.path : res;
-      const suggestedMode = typeof res === 'object' ? res.suggestedMode : null;
-      const hasMods = typeof res === 'object' ? res.hasMods : false;
-      const hasPacks = typeof res === 'object' ? res.hasPacks : false;
-
-      // Smart auto-detection of selected directory
-      if (suggestedMode === 'mods' || (hasMods && !hasPacks)) {
-        setGameDir(chosen);
-        setStudioMode('mods');
-        try {
-          localStorage.setItem('mc_last_game_dir', chosen);
-        } catch (e) {}
-        setModRefreshTick(prev => prev + 1);
-      } else if (suggestedMode === 'packs' || (hasPacks && !hasMods)) {
-        setCurrentFolder(chosen);
-        setStudioMode('packs');
-        try {
-          localStorage.setItem('mc_last_pack_dir', chosen);
-        } catch (e) {}
-        loadPacks(chosen);
-      } else {
-        // Fallback for custom or multi-purpose instances
-        if (studioMode === 'mods') {
-          setGameDir(chosen);
-          try {
-            localStorage.setItem('mc_last_game_dir', chosen);
-          } catch (e) {}
-          setModRefreshTick(prev => prev + 1);
-        } else {
-          setCurrentFolder(chosen);
-          try {
-            localStorage.setItem('mc_last_pack_dir', chosen);
-          } catch (e) {}
-          loadPacks(chosen);
-        }
-      }
+    if (!window.electronAPI) return;
+    const res = await window.electronAPI.selectFolder(currentFolder);
+    if (!res) return;
+    const chosen = typeof res === 'object' ? res.path : res;
+    if (chosen) {
+      setCurrentFolder(chosen);
+      try {
+        localStorage.setItem('mc_last_pack_dir', chosen);
+      } catch (e) {}
+      loadPacks(chosen);
     }
   };
 
   const handleReorder = async (newPacks) => {
     setPacks(newPacks);
-    // Save order permanently to pack-order.json
-    if (window.electronAPI && window.electronAPI.savePackOrder) {
-      const fileNames = newPacks.map(p => p.fileName);
-      await window.electronAPI.savePackOrder(currentFolder, fileNames);
+    if (window.electronAPI?.savePackOrder) {
+      await window.electronAPI.savePackOrder(currentFolder, newPacks.map(p => p.fileName));
     }
   };
 
   const handleToggleEnable = (packId) => {
-    setPacks(prev => prev.map(p => p.id === packId ? { ...p, enabled: !p.enabled } : p));
+    setPacks(prev => prev.map(p => (p.id === packId ? { ...p, enabled: !p.enabled } : p)));
   };
 
   const handleSelectAll = () => {
@@ -210,6 +189,7 @@ export default function App() {
       packId,
       packName: pack ? pack.name : 'Unknown Pack'
     });
+    setIsPreviewOpen(true);
   };
 
   const fetchAssetData = async (packId, relativePath) => {
@@ -239,23 +219,61 @@ export default function App() {
     }
   };
 
+  const handlePromotePackAbove = (packIdToPromote, targetPackId) => {
+    const fromIdx = packs.findIndex(p => p.id === packIdToPromote);
+    const toIdx = packs.findIndex(p => p.id === targetPackId);
+    if (fromIdx === -1 || toIdx === -1 || fromIdx <= toIdx) return;
+    const updated = [...packs];
+    const [moved] = updated.splice(fromIdx, 1);
+    moved.enabled = true;
+    updated.splice(toIdx, 0, moved);
+    handleReorder(updated);
+    showToast(`Đã đưa "${moved.name}" lên vị trí #${toIdx + 1}`);
+  };
+
+  const handleApplyPreset = (preset) => {
+    if (!preset || !Array.isArray(preset.items)) return;
+    const orderMap = new Map(preset.items.map((it, idx) => [it.fileName, { idx, enabled: it.enabled }]));
+    const updated = [...packs]
+      .map(p => {
+        const saved = orderMap.get(p.fileName);
+        return saved ? { ...p, enabled: saved.enabled } : { ...p, enabled: false };
+      })
+      .sort((a, b) => {
+        const ia = orderMap.has(a.fileName) ? orderMap.get(a.fileName).idx : 99999;
+        const ib = orderMap.has(b.fileName) ? orderMap.get(b.fileName).idx : 99999;
+        return ia - ib;
+      });
+    handleReorder(updated);
+    showToast(`Đã áp dụng preset "${preset.name}"`);
+  };
+
+  const handleImportPackFiles = async (filePaths) => {
+    if (!window.electronAPI?.importPackFiles || !currentFolder || !filePaths?.length) return;
+    const res = await window.electronAPI.importPackFiles({ targetDir: currentFolder, filePaths });
+    if (res?.success && res.copiedCount > 0) {
+      loadPacks(currentFolder);
+      showToast(`Đã thêm ${res.copiedCount} tệp pack vào thư mục`);
+    }
+    return res;
+  };
+
   const enabledPacks = packs.filter(p => p.enabled);
 
+  const lazyFallback = (
+    <div className="flex-1 flex items-center justify-center bg-[var(--bg-app)] text-[var(--text-secondary)] text-xs">
+      <Loader2 className="w-4 h-4 animate-spin mr-2 text-emerald-500" />
+      <span>Đang tải mô-đun...</span>
+    </div>
+  );
+
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#121316]">
+    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
       {/* Top Navigation */}
       <Navbar
-        activeStudioMode={studioMode}
-        onChangeStudioMode={setStudioMode}
-        currentFolder={studioMode === 'mods' ? (gameDir || currentFolder) : currentFolder}
+        currentFolder={currentFolder}
         onSelectFolder={handleSelectFolder}
-        onRefresh={() => {
-          if (studioMode === 'packs') {
-            loadPacks(currentFolder);
-          } else {
-            setModRefreshTick(prev => prev + 1);
-          }
-        }}
+        onRefresh={() => loadPacks(currentFolder)}
         onOpenFolder={handleOpenFolder}
         onOpenBakeModal={() => setIsBakeOpen(true)}
         totalPacks={packs.length}
@@ -263,123 +281,199 @@ export default function App() {
         loading={loading}
       />
 
-      {studioMode === 'mods' ? (
-        <ModStudio
-          gameDir={gameDir || currentFolder}
-          refreshTick={modRefreshTick}
-          onSelectFolder={handleSelectFolder}
-          onOpenFolder={handleOpenFolder}
-        />
-      ) : (
-        /* Main Workspace: 3 Columns for Resource Packs */
-        <div className="flex-1 flex overflow-hidden">
-          {/* Column 1: Priority Stack & Pack Manager */}
-          <div className="w-[340px] min-w-[320px] max-w-[380px] h-full shrink-0">
-            <PackList
-              packs={packs}
-              onReorder={handleReorder}
-              onToggleEnable={handleToggleEnable}
-              onSelectAll={handleSelectAll}
-              onDeselectAll={handleDeselectAll}
-              onOpenExport={() => setIsExportOpen(true)}
-            />
-          </div>
+      {/* Main Workspace: Floating Bento Columns with Resizable Splitters */}
+      <div className="flex-1 flex overflow-hidden bg-[var(--bg-canvas)] p-2.5">
+        {/* Column 1: Priority Stack & Pack Manager */}
+        <div
+          style={{ width: `${leftWidth}px` }}
+          className="h-full shrink-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xl overflow-hidden"
+        >
+          <PackList
+            packs={packs}
+            currentFolder={currentFolder}
+            onReorder={handleReorder}
+            onToggleEnable={handleToggleEnable}
+            onSelectAll={handleSelectAll}
+            onDeselectAll={handleDeselectAll}
+            onOpenExport={() => setIsExportOpen(true)}
+            onApplyPreset={handleApplyPreset}
+            onImportPackFiles={handleImportPackFiles}
+          />
+        </div>
 
-          {/* Column 2: Conflict Matrix & Asset Inspector (Middle) */}
-          <div className="flex-1 min-w-[380px] h-full flex flex-col border-r border-[#2a2d36]">
-            {/* Subheader tabs */}
-            <div className="h-10 bg-[#16181d] border-b border-[#2a2d36] px-3 flex items-center justify-between">
-              <div className="flex items-center space-x-1">
-                <button
-                  onClick={() => setMiddleTab('conflicts')}
-                  className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
-                    middleTab === 'conflicts'
-                      ? 'bg-[#22252e] text-emerald-400 border border-[#333744]'
-                      : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Bảng xung đột (Conflicts)</span>
-                </button>
+        {/* Resizable Gutter 1 */}
+        <div
+          onMouseDown={startResizeLeft}
+          title="Kéo để thay đổi độ rộng"
+          className="w-2.5 h-full shrink-0 cursor-col-resize group flex items-center justify-center"
+        >
+          <div className="w-0.5 h-10 rounded-full bg-white/10 group-hover:bg-emerald-400/80 transition-colors" />
+        </div>
 
-                <button
-                  onClick={() => setMiddleTab('browser')}
-                  className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
-                    middleTab === 'browser'
-                      ? 'bg-[#22252e] text-emerald-400 border border-[#333744]'
-                      : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  <ListTree className="w-3.5 h-3.5 text-blue-400" />
-                  <span>Kho tài nguyên hợp nhất</span>
-                </button>
-              </div>
+        {/* Column 2: Conflict Matrix, Asset Browser & Modrinth Hub */}
+        <div className="flex-1 min-w-[360px] h-full flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xl overflow-hidden">
+          <div className="h-11 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-3 flex items-center justify-between gap-2">
+            <div className="flex items-center space-x-1 overflow-x-auto no-scrollbar">
+              <button
+                onClick={() => handleSelectMiddleTab('conflicts')}
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer shrink-0 ${
+                  middleTab === 'conflicts'
+                    ? 'bg-[var(--bg-elevated)] text-emerald-400 border border-[var(--border-strong)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                <span>Bảng xung đột</span>
+              </button>
+
+              <button
+                onClick={() => handleSelectMiddleTab('browser')}
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer shrink-0 ${
+                  middleTab === 'browser'
+                    ? 'bg-[var(--bg-elevated)] text-emerald-400 border border-[var(--border-strong)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <ListTree className="w-3.5 h-3.5 text-blue-500" />
+                <span>Kho tài nguyên hợp nhất</span>
+              </button>
+
+              <button
+                onClick={() => handleSelectMiddleTab('modrinth')}
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer shrink-0 ${
+                  middleTab === 'modrinth'
+                    ? 'bg-[var(--bg-elevated)] text-emerald-400 border border-[var(--border-strong)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Tải từ Modrinth</span>
+              </button>
             </div>
 
-            {/* Middle Body */}
-            <div className="flex-1 overflow-hidden">
-              {middleTab === 'conflicts' ? (
-                <ConflictMatrix
-                  packs={packs}
-                  activeAsset={activeAsset}
-                  onSelectAssetForPreview={handleSelectAssetForPreview}
-                />
+            <button
+              onClick={() => setIsPreviewOpen(!isPreviewOpen)}
+              className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer shrink-0"
+              title={isPreviewOpen ? 'Thu gọn khung xem trước 3d' : 'Mở khung xem trước 3d'}
+            >
+              {isPreviewOpen ? (
+                <PanelRightClose className="w-3.5 h-3.5" />
               ) : (
-                <TextureBrowser
-                  packs={packs}
-                  activeAsset={activeAsset}
-                  onSelectAssetForPreview={handleSelectAssetForPreview}
-                  onFetchAsset={fetchAssetData}
-                />
+                <>
+                  <PanelRightOpen className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Xem trước</span>
+                </>
               )}
-            </div>
+            </button>
           </div>
 
-          {/* Column 3: 3D Interactive Previewer (Right, 420px) */}
-          <div className="w-[420px] min-w-[380px] max-w-[500px] h-full flex flex-col bg-[#14161b]">
-            <div className="h-10 bg-[#16181d] border-b border-[#2a2d36] px-3 flex items-center justify-between">
-              <div className="flex items-center space-x-1.5 text-xs font-semibold text-gray-200">
-                <Box className="w-4 h-4 text-emerald-400" />
-                <span>3D WebGL sandbox preview</span>
-              </div>
-              {activeAsset && (
-                <span className="text-[10px] text-gray-400 truncate max-w-[180px]" title={activeAsset.path}>
-                  {activeAsset.path.split('/').pop()}
-                </span>
-              )}
-            </div>
-
-            <div className="flex-1 overflow-hidden">
-              <Viewer3D
-                activeAsset={activeAsset}
+          <div className="flex-1 overflow-hidden">
+            {middleTab === 'conflicts' ? (
+              <ConflictMatrix
                 packs={packs}
+                activeAsset={activeAsset}
+                onSelectAssetForPreview={handleSelectAssetForPreview}
+                onFetchAsset={fetchAssetData}
+                onPromotePackAbove={handlePromotePackAbove}
+              />
+            ) : middleTab === 'browser' ? (
+              <TextureBrowser
+                packs={packs}
+                activeAsset={activeAsset}
+                onSelectAssetForPreview={handleSelectAssetForPreview}
                 onFetchAsset={fetchAssetData}
               />
-            </div>
+            ) : (
+              <Suspense fallback={lazyFallback}>
+                <ModrinthBrowser
+                  packs={packs}
+                  currentFolder={currentFolder}
+                  onPackDownloaded={() => {
+                    loadPacks(currentFolder);
+                    showToast('Đã tải pack từ Modrinth và cập nhật danh sách');
+                  }}
+                />
+              </Suspense>
+            )}
           </div>
         </div>
-      )}
+
+        {/* Column 3: Resizable & Collapsible 3D Interactive Previewer */}
+        {isPreviewOpen && (
+          <>
+            <div
+              onMouseDown={startResizeRight}
+              title="Kéo để thay đổi độ rộng"
+              className="w-2.5 h-full shrink-0 cursor-col-resize group flex items-center justify-center"
+            >
+              <div className="w-0.5 h-10 rounded-full bg-white/10 group-hover:bg-emerald-400/80 transition-colors" />
+            </div>
+
+            <div
+              style={{ width: `${rightWidth}px` }}
+              className="h-full shrink-0 flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xl overflow-hidden"
+            >
+              <div className="h-11 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-3 flex items-center justify-between">
+                <div className="flex items-center space-x-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                  <Box className="w-4 h-4 text-emerald-500" />
+                  <span>Xem trước 3d sandbox</span>
+                </div>
+                {activeAsset && (
+                  <span className="text-[10px] text-[var(--text-secondary)] truncate max-w-[180px]" title={activeAsset.path}>
+                    {activeAsset.path.split('/').pop()}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex-1 overflow-hidden">
+                <Suspense fallback={lazyFallback}>
+                  <Viewer3D
+                    activeAsset={activeAsset}
+                    packs={packs}
+                    onFetchAsset={fetchAssetData}
+                  />
+                </Suspense>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
 
       {/* Export Order Modal */}
-      <ExportOrderModal
-        isOpen={isExportOpen}
-        onClose={() => setIsExportOpen(false)}
-        packs={packs}
-        currentFolder={currentFolder}
-        onOpenFolder={handleOpenFolder}
-      />
+      {isExportOpen && (
+        <Suspense fallback={null}>
+          <ExportOrderModal
+            isOpen={isExportOpen}
+            onClose={() => setIsExportOpen(false)}
+            packs={packs}
+            currentFolder={currentFolder}
+            onOpenFolder={handleOpenFolder}
+          />
+        </Suspense>
+      )}
 
       {/* Bake Modal */}
-      <BakeModal
-        isOpen={isBakeOpen}
-        onClose={() => setIsBakeOpen(false)}
-        enabledPacks={enabledPacks}
-        currentFolder={currentFolder}
-        gameDir={gameDir}
-        onBake={handleBake}
-        onSelectSaveFile={handleSelectSaveFile}
-        onOpenFolder={handleOpenFolder}
-      />
+      {isBakeOpen && (
+        <Suspense fallback={null}>
+          <BakeModal
+            isOpen={isBakeOpen}
+            onClose={() => setIsBakeOpen(false)}
+            enabledPacks={enabledPacks}
+            currentFolder={currentFolder}
+            onBake={handleBake}
+            onSelectSaveFile={handleSelectSaveFile}
+            onOpenFolder={handleOpenFolder}
+          />
+        </Suspense>
+      )}
+
+      {/* Lightweight Toast Notification */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 flex items-center space-x-2 px-3.5 py-2.5 rounded-xl bg-[var(--bg-elevated)] border border-emerald-500/40 shadow-2xl text-xs font-medium text-[var(--text-primary)]">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>{toast.message}</span>
+        </div>
+      )}
     </div>
   );
 }

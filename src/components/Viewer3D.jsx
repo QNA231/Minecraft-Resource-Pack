@@ -107,6 +107,13 @@ export default function Viewer3D({
   const [hasEnchantGlint, setHasEnchantGlint] = useState(false);
   const [textureStatus, setTextureStatus] = useState('Sẵn sàng');
   const [sourcePackName, setSourcePackName] = useState('Chưa chọn asset');
+
+  const autoRotateRef = useRef(autoRotate);
+  const viewModeRef = useRef(viewMode);
+  const hasAssetRef = useRef(Boolean(activeAsset));
+  const glintActiveRef = useRef(false);
+  const requestRenderRef = useRef(() => {});
+  const gridRef = useRef(null);
   
   // Compute if current asset is an enchantable weapon, tool, armor, or magic item
   const isEnchantable = React.useMemo(() => {
@@ -145,8 +152,15 @@ export default function Viewer3D({
     }
   }, [isEnchantable, activeAsset]);
   
-  // 2D Viewer zoom scale
+  // 2d Viewer zoom & pan state
   const [zoomLevel, setZoomLevel] = useState(1);
+  const [pan2d, setPan2d] = useState({ x: 0, y: 0 });
+  const panDragRef = useRef({ active: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+
+  useEffect(() => {
+    setZoomLevel(1);
+    setPan2d({ x: 0, y: 0 });
+  }, [activeAsset]);
 
   const [rawImageData, setRawImageData] = useState(null);
   const [rawImageDim, setRawImageDim] = useState({ w: 0, h: 0 });
@@ -161,7 +175,16 @@ export default function Viewer3D({
   const prevMouseRef = useRef({ x: 0, y: 0 });
   const animIntervalRef = useRef(null);
 
-  // Initialize Three.js scene
+  // Keep live state refs in sync and kick off rendering on demand
+  useEffect(() => {
+    autoRotateRef.current = autoRotate;
+    viewModeRef.current = viewMode;
+    hasAssetRef.current = Boolean(activeAsset);
+    glintActiveRef.current = Boolean(hasEnchantGlint && isEnchantable);
+    requestRenderRef.current();
+  }, [autoRotate, viewMode, activeAsset, hasEnchantGlint, isEnchantable]);
+
+  // Initialize Three.js scene ONCE (never torn down on asset/glint toggles)
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -199,30 +222,35 @@ export default function Viewer3D({
     const grid = new THREE.GridHelper(6, 12, 0x2a2d36, 0x1d2027);
     grid.position.y = -0.9;
     scene.add(grid);
+    gridRef.current = grid;
 
     const group = new THREE.Group();
     scene.add(group);
     meshGroupRef.current = group;
 
-    let clock = new THREE.Clock();
+    const clock = new THREE.Clock();
+    let rafActive = false;
 
-    const animate = () => {
-      reqIdRef.current = requestAnimationFrame(animate);
+    const needsContinuousLoop = () =>
+      !document.hidden &&
+      viewModeRef.current === '3d' &&
+      hasAssetRef.current &&
+      (autoRotateRef.current || isDraggingRef.current || glintActiveRef.current);
+
+    const renderFrame = () => {
       const elapsedTime = clock.getElapsedTime();
 
       if (meshGroupRef.current) {
-        if (autoRotate && !isDraggingRef.current) {
+        if (autoRotateRef.current && !isDraggingRef.current) {
           meshGroupRef.current.rotation.y += 0.01;
         }
-        if (meshGroupRef.current.userData.isItem) {
+        if (meshGroupRef.current.userData.isItem && autoRotateRef.current) {
           meshGroupRef.current.position.y = Math.sin(elapsedTime * 2.5) * 0.06;
-        } else {
+        } else if (!meshGroupRef.current.userData.isItem) {
           meshGroupRef.current.position.y = 0;
         }
 
-        // Shimmering Enchantment Glint pulse (Royal Purple wave on enchantable items only)
-        // Stand base & wooden rods (noGlint) are strictly excluded
-        if (hasEnchantGlint && isEnchantable) {
+        if (glintActiveRef.current) {
           const glint = (Math.sin(elapsedTime * 4.0) * 0.5 + 0.5) * 0.7 + 0.3;
           meshGroupRef.current.traverse((child) => {
             if (child.isMesh && child.material && child.material.emissive && !child.userData.noGlint) {
@@ -232,8 +260,8 @@ export default function Viewer3D({
           });
         } else {
           meshGroupRef.current.traverse((child) => {
-            if (child.isMesh && child.material && child.material.emissive) {
-              if (!child.userData.isTorchFlame) {
+            if (child.isMesh && child.material && child.material.emissive && !child.userData.isTorchFlame) {
+              if (child.material.emissiveIntensity !== 0) {
                 child.material.emissive.setRGB(0, 0, 0);
                 child.material.emissiveIntensity = 0;
               }
@@ -244,11 +272,36 @@ export default function Viewer3D({
 
       renderer.render(scene, camera);
     };
-    animate();
+
+    const loop = () => {
+      if (!needsContinuousLoop()) {
+        rafActive = false;
+        return;
+      }
+      renderFrame();
+      reqIdRef.current = requestAnimationFrame(loop);
+    };
+
+    const scheduleRender = () => {
+      if (document.hidden || viewModeRef.current !== '3d') return;
+      renderFrame();
+      if (needsContinuousLoop() && !rafActive) {
+        rafActive = true;
+        reqIdRef.current = requestAnimationFrame(loop);
+      }
+    };
+
+    requestRenderRef.current = scheduleRender;
+    scheduleRender();
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) scheduleRender();
+    };
 
     const onMouseDown = (e) => {
       isDraggingRef.current = true;
       prevMouseRef.current = { x: e.clientX, y: e.clientY };
+      scheduleRender();
     };
 
     const onMouseMove = (e) => {
@@ -258,12 +311,18 @@ export default function Viewer3D({
       meshGroupRef.current.rotation.y += deltaX * 0.01;
       meshGroupRef.current.rotation.x += deltaY * 0.01;
       prevMouseRef.current = { x: e.clientX, y: e.clientY };
+      if (!rafActive) renderFrame();
     };
 
-    const onMouseUp = () => { isDraggingRef.current = false; };
+    const onMouseUp = () => {
+      isDraggingRef.current = false;
+      scheduleRender();
+    };
+
     const onWheel = (e) => {
       camera.position.multiplyScalar(1 + e.deltaY * 0.001);
       camera.position.clampLength(1.0, 9.0);
+      if (!rafActive) renderFrame();
     };
 
     const dom = renderer.domElement;
@@ -271,6 +330,7 @@ export default function Viewer3D({
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
     dom.addEventListener('wheel', onWheel, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const handleResize = () => {
       if (!container || !rendererRef.current) return;
@@ -279,19 +339,22 @@ export default function Viewer3D({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       rendererRef.current.setSize(w, h);
+      renderFrame();
     };
     window.addEventListener('resize', handleResize);
 
     return () => {
+      rafActive = false;
       cancelAnimationFrame(reqIdRef.current);
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       dom.removeEventListener('mousedown', onMouseDown);
       dom.removeEventListener('wheel', onWheel);
       renderer.dispose();
     };
-  }, [hasEnchantGlint, isEnchantable]);
+  }, []);
 
   // Update Model Geometry & Textures
   useEffect(() => {
@@ -311,13 +374,11 @@ export default function Viewer3D({
     }
 
     if (!activeAsset) {
-      const geo = new THREE.BoxGeometry(1.2, 1.2, 1.2);
-      const mat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.5 });
-      group.add(new THREE.Mesh(geo, mat));
-      setSourcePackName('Chọn một tài nguyên từ danh sách');
-      setTextureStatus('Chờ chọn asset...');
+      setSourcePackName('Chưa chọn tài nguyên');
+      setTextureStatus('Sẵn sàng xem trước');
       setRawImageData(null);
       group.userData.isItem = false;
+      requestRenderRef.current();
       return;
     }
 
@@ -687,8 +748,10 @@ export default function Viewer3D({
         const geo = new THREE.BoxGeometry(1.2, 1.2, 1.2);
         const mat = new THREE.MeshStandardMaterial({ map: baseTex, roughness: 0.6 });
         group.add(new THREE.Mesh(geo, mat));
-        setTextureStatus(`Khối Lập Phương 3D (${imgWidth}x${imgWidth})`);
+        setTextureStatus(`Khối lập phương 3d (${imgWidth}x${imgWidth})`);
       }
+
+      requestRenderRef.current();
     };
 
     loadTexture();
@@ -701,91 +764,91 @@ export default function Viewer3D({
   const resetCamera = () => {
     if (meshGroupRef.current) {
       meshGroupRef.current.rotation.set(0, 0, 0);
+      requestRenderRef.current();
     }
   };
 
   return (
-    <div className="relative flex flex-col h-full bg-[#14161b] select-none overflow-hidden">
+    <div className="relative flex flex-col h-full bg-[var(--bg-app)] select-none overflow-hidden transition-colors">
       {/* Top Bar Controls */}
-      <div className="p-2 border-b border-[#252833] flex items-center justify-between bg-[#171920] z-10 flex-wrap gap-1.5">
-        {/* Switch Mode: 3D vs 2D Texture */}
-        <div className="flex items-center space-x-1 bg-[#1f2229] p-0.5 rounded-lg border border-[#323642]">
+      <div className="p-2 border-b border-[var(--border-subtle)] flex items-center justify-between bg-[var(--bg-surface)] z-10 flex-wrap gap-1.5">
+        {/* Switch Mode: 3d vs 2d Texture */}
+        <div className="flex items-center space-x-1 bg-[var(--bg-app)] p-0.5 rounded-lg border border-[var(--border-subtle)]">
           <button
             onClick={() => setViewMode('3d')}
-            className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition ${
+            className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer ${
               viewMode === '3d'
-                ? 'bg-emerald-600 text-white shadow'
-                : 'text-gray-400 hover:text-gray-200'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Box className="w-3.5 h-3.5" />
-            <span>Mô hình 3D</span>
+            <span>Mô hình 3d</span>
           </button>
 
           <button
             onClick={() => setViewMode('2d')}
-            className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition ${
+            className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer ${
               viewMode === '2d'
-                ? 'bg-emerald-600 text-white shadow'
-                : 'text-gray-400 hover:text-gray-200'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
             <ImageIcon className="w-3.5 h-3.5" />
-            <span>Xem Ảnh 2D</span>
+            <span>Xem ảnh 2d</span>
           </button>
         </div>
 
-        {/* Switch Model Source (Only for mob entities): Pack CEM vs Vanilla Base */}
+        {/* Switch Model Source (Only for mob entities): Pack cem vs Vanilla Base */}
         {viewMode === '3d' && detectedMob && (
-          <div className="flex items-center space-x-1 bg-[#1f2229] p-0.5 rounded-lg border border-[#323642]">
+          <div className="flex items-center space-x-1 bg-[var(--bg-app)] p-0.5 rounded-lg border border-[var(--border-subtle)]">
             <button
               onClick={() => setModelSource('pack')}
-              className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition ${
+              className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer ${
                 modelSource === 'pack'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-gray-400 hover:text-gray-200'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
-              title="Dựng mô hình từ Resource Pack (Fresh Animations / OptiFine CEM)"
+              title="Dựng mô hình từ Resource Pack (Fresh Animations / OptiFine cem)"
             >
-              <span>Pack 3D (CEM)</span>
+              <span>Pack 3d (cem)</span>
             </button>
             <button
               onClick={() => setModelSource('vanilla')}
-              className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition ${
+              className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer ${
                 modelSource === 'vanilla'
-                  ? 'bg-amber-600 text-white shadow'
-                  : 'text-gray-400 hover:text-gray-200'
+                  ? 'bg-amber-600 text-white shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
-              title="Dựng mô hình chuẩn game Minecraft (90 Vanilla Mob Base chuẩn 100%)"
+              title="Dựng mô hình chuẩn game Minecraft"
             >
-              <span>Vanilla Base</span>
+              <span>Vanilla base</span>
             </button>
           </div>
         )}
 
-        {/* 3D controls */}
+        {/* 3d controls */}
         {viewMode === '3d' ? (
           <div className="flex items-center space-x-1 flex-wrap">
-            {/* Enchantment Glint Toggle (ONLY visible for enchantable weapons, tools, armor, books) */}
             {isEnchantable && (
               <button
                 onClick={() => setHasEnchantGlint(!hasEnchantGlint)}
-                className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold border transition ${
+                className={`flex items-center space-x-1 px-2.5 py-1 rounded text-[11px] font-semibold border transition cursor-pointer ${
                   hasEnchantGlint
-                    ? 'bg-purple-600/30 text-purple-300 border-purple-500/60 shadow-lg shadow-purple-950/40'
-                    : 'bg-[#1f2229] text-gray-400 hover:text-gray-200 border-[#323642]'
+                    ? 'bg-purple-600/20 text-purple-300 border-purple-500/50'
+                    : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)]'
                 }`}
-                title="Bật/Tắt hiệu ứng Phù Phép tím lấp lánh (Enchantment Shimmer)"
+                title="Bật/Tắt hiệu ứng phù phép tím lấp lánh"
               >
-                <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-                <span>Phù Phép</span>
+                <Sparkles className="w-3.5 h-3.5 text-purple-500" />
+                <span>Phù phép</span>
               </button>
             )}
 
             <button
               onClick={() => setAutoRotate(!autoRotate)}
-              className={`p-1 rounded text-xs transition ${
-                autoRotate ? 'text-emerald-400 bg-emerald-500/10' : 'text-gray-400 hover:text-gray-200'
+              className={`p-1 rounded text-xs transition cursor-pointer ${
+                autoRotate ? 'text-emerald-400 bg-emerald-500/10' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
               title={autoRotate ? 'Dừng tự động xoay' : 'Bật tự động xoay'}
             >
@@ -793,36 +856,39 @@ export default function Viewer3D({
             </button>
             <button
               onClick={resetCamera}
-              className="p-1 rounded text-gray-400 hover:text-gray-200 hover:bg-[#252933] transition"
+              className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
               title="Khôi phục góc nhìn"
             >
               <RefreshCcw className="w-3.5 h-3.5" />
             </button>
           </div>
         ) : (
-          /* 2D Zoom Controls */
+          /* 2d Zoom Controls */
           <div className="flex items-center space-x-1">
             <button
-              onClick={() => setZoomLevel(prev => Math.max(0.5, prev - 0.25))}
-              className="p-1 rounded bg-[#1f2229] hover:bg-[#282c35] text-gray-300 text-xs border border-[#323642]"
+              onClick={() => setZoomLevel(prev => Math.max(0.25, +(prev / 1.25).toFixed(2)))}
+              className="p-1 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] text-xs border border-[var(--border-subtle)] cursor-pointer"
               title="Thu nhỏ"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <span className="text-[10px] font-mono text-gray-300 px-1">
+            <span className="text-[10px] font-mono text-[var(--text-secondary)] px-1 min-w-[38px] text-center">
               {Math.round(zoomLevel * 100)}%
             </span>
             <button
-              onClick={() => setZoomLevel(prev => Math.min(4, prev + 0.25))}
-              className="p-1 rounded bg-[#1f2229] hover:bg-[#282c35] text-gray-300 text-xs border border-[#323642]"
+              onClick={() => setZoomLevel(prev => Math.min(8, +(prev * 1.25).toFixed(2)))}
+              className="p-1 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] text-xs border border-[var(--border-subtle)] cursor-pointer"
               title="Phóng to"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
             <button
-              onClick={() => setZoomLevel(1)}
-              className="px-1.5 py-1 rounded bg-[#1f2229] hover:bg-[#282c35] text-[10px] text-gray-300 border border-[#323642]"
-              title="Đặt lại kích thước"
+              onClick={() => {
+                setZoomLevel(1);
+                setPan2d({ x: 0, y: 0 });
+              }}
+              className="px-1.5 py-1 rounded bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] text-[10px] text-[var(--text-primary)] border border-[var(--border-subtle)] cursor-pointer"
+              title="Đặt lại kích thước & vị trí"
             >
               100%
             </button>
@@ -832,48 +898,104 @@ export default function Viewer3D({
 
       {/* Main View Area */}
       <div className="flex-1 relative overflow-hidden flex items-center justify-center">
-        {viewMode === '3d' ? (
-          <div 
-            ref={mountRef} 
-            className="w-full h-full cursor-grab active:cursor-grabbing outline-none"
-          />
-        ) : (
-          /* LARGE 2D TEXTURE INSPECTOR */
-          <div className="w-full h-full p-4 flex flex-col items-center justify-center overflow-auto bg-[#101115]">
-            {rawImageData ? (
-              <div className="flex flex-col items-center space-y-4 max-w-full">
-                <div 
-                  className="p-4 rounded-xl border border-[#2e323e] shadow-2xl flex items-center justify-center overflow-auto"
-                  style={{
-                    backgroundImage: 'linear-gradient(45deg, #18191d 25%, transparent 25%), linear-gradient(-45deg, #18191d 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #18191d 75%), linear-gradient(-45deg, transparent 75%, #18191d 75%)',
-                    backgroundSize: '20px 20px',
-                    backgroundColor: '#121316'
-                  }}
-                >
-                  <img
-                    src={rawImageData}
-                    alt=""
-                    style={{ transform: `scale(${zoomLevel})`, transformOrigin: 'center' }}
-                    className="max-w-[360px] max-h-[360px] object-contain pixelated transition-transform duration-150"
-                  />
-                </div>
-
-                <div className="text-center space-y-1">
-                  <div className="text-xs font-mono text-emerald-300 font-bold">
-                    Kích thước: {rawImageDim.w} x {rawImageDim.h} px
-                  </div>
-                  {animFrames > 1 && (
-                    <div className="text-xs text-amber-400 font-mono font-semibold">
-                      Hoạt ảnh động: {animFrames} frames ({rawImageDim.w}x{rawImageDim.w} / frame)
-                    </div>
-                  )}
-                  <div className="text-[11px] text-gray-400">
-                    Texture sắc nét pixel-perfect nguyên bản (Độ phân giải chuẩn)
-                  </div>
-                </div>
+        <div
+          ref={mountRef}
+          className={`w-full h-full cursor-grab active:cursor-grabbing outline-none ${viewMode === '3d' ? 'block' : 'hidden'}`}
+        />
+        {viewMode === '3d' && !activeAsset && (
+          <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-6">
+            <div className="max-w-[260px] p-5 rounded-2xl bg-[var(--bg-surface)]/95 border border-[var(--border-strong)] shadow-xl text-center space-y-2.5">
+              <div className="w-11 h-11 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400 mx-auto">
+                <Box className="w-5 h-5" />
               </div>
-            ) : (
-              <div className="text-xs text-gray-500">
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                Chọn tài nguyên để xem trước
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                Bấm vào bất kỳ khối, vật phẩm hoặc thực thể nào ở cột giữa để dựng mô hình 3d hoặc soi điểm ảnh 2d.
+              </p>
+            </div>
+          </div>
+        )}
+        {viewMode === '2d' && (
+          /* 2d Texture Inspector with Smooth Wheel Zoom & Drag Pan */
+          <div
+            className="w-full h-full flex flex-col bg-[var(--bg-app)] overflow-hidden"
+            onWheel={(e) => {
+              if (!rawImageData) return;
+              const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+              setZoomLevel(prev => Math.min(8, Math.max(0.25, +(prev * factor).toFixed(3))));
+            }}
+          >
+            {rawImageData ? (() => {
+              const baseScale = Math.min(220 / Math.max(1, rawImageDim.w), 220 / Math.max(1, rawImageDim.h));
+              const baseW = Math.max(16, Math.round(rawImageDim.w * baseScale));
+              const baseH = Math.max(16, Math.round(rawImageDim.h * baseScale));
+
+              return (
+                <>
+                  <div
+                    className="flex-1 relative overflow-hidden flex items-center justify-center cursor-grab active:cursor-grabbing"
+                    onMouseDown={(e) => {
+                      panDragRef.current = {
+                        active: true,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origX: pan2d.x,
+                        origY: pan2d.y
+                      };
+                    }}
+                    onMouseMove={(e) => {
+                      if (!panDragRef.current.active) return;
+                      setPan2d({
+                        x: panDragRef.current.origX + (e.clientX - panDragRef.current.startX),
+                        y: panDragRef.current.origY + (e.clientY - panDragRef.current.startY)
+                      });
+                    }}
+                    onMouseUp={() => { panDragRef.current.active = false; }}
+                    onMouseLeave={() => { panDragRef.current.active = false; }}
+                    onDoubleClick={() => {
+                      setZoomLevel(1);
+                      setPan2d({ x: 0, y: 0 });
+                    }}
+                  >
+                    <div
+                      className="p-3 rounded-xl border border-[var(--border-strong)] shadow-xl flex items-center justify-center select-none"
+                      style={{
+                        transform: `translate(${pan2d.x}px, ${pan2d.y}px) scale(${zoomLevel})`,
+                        transformOrigin: 'center',
+                        backgroundImage: 'linear-gradient(45deg, #18191d 25%, transparent 25%), linear-gradient(-45deg, #18191d 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #18191d 75%), linear-gradient(-45deg, transparent 75%, #18191d 75%)',
+                        backgroundSize: '20px 20px',
+                        backgroundColor: '#121316'
+                      }}
+                    >
+                      <img
+                        src={rawImageData}
+                        alt=""
+                        draggable={false}
+                        style={{ width: `${baseW}px`, height: `${baseH}px` }}
+                        className="pixelated pointer-events-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] text-center space-y-0.5 shrink-0">
+                    <div className="text-xs font-mono text-emerald-400 font-bold">
+                      Kích thước gốc: {rawImageDim.w} x {rawImageDim.h} px
+                    </div>
+                    {animFrames > 1 && (
+                      <div className="text-[11px] text-amber-400 font-mono font-semibold">
+                        Hoạt ảnh động: {animFrames} khung ({rawImageDim.w}x{rawImageDim.w} / khung)
+                      </div>
+                    )}
+                    <div className="text-[10px] text-[var(--text-muted)]">
+                      Cuộn chuột để zoom (25%–800%) • Kéo để di chuyển • Nhấp đúp để đặt lại
+                    </div>
+                  </div>
+                </>
+              );
+            })() : (
+              <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-muted)]">
                 Chưa có ảnh texture nào được chọn
               </div>
             )}
@@ -881,23 +1003,23 @@ export default function Viewer3D({
         )}
       </div>
 
-      {/* Bottom Info HUD */}
-      <div className="p-2.5 border-t border-[#252833] bg-[#171920] flex items-center justify-between text-xs">
+      {/* Bottom Info */}
+      <div className="p-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between text-xs">
         <div className="flex items-center space-x-2 min-w-0">
-          <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+          <div className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
           <div className="min-w-0">
-            <div className="text-[10px] text-gray-400 truncate">
+            <div className="text-[10px] text-[var(--text-muted)] truncate">
               {sourcePackName}
             </div>
-            <div className="text-[11px] font-semibold text-emerald-300 truncate">
+            <div className="text-[11px] font-semibold text-emerald-400 truncate">
               {textureStatus}
             </div>
           </div>
         </div>
 
         {viewMode === '3d' && (
-          <div className="text-[10px] text-gray-400 shrink-0">
-            Kéo xoay • Cuộn zoom
+          <div className="text-[10px] text-[var(--text-muted)] shrink-0">
+            Kéo xoay • Cuộn phóng to/nhỏ
           </div>
         )}
       </div>
